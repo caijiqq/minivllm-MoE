@@ -12,16 +12,22 @@ def load_moe_weights(model, path, device, prefix=""):
     """按 HF 原名装载 BF16 权重。传入 model.layers.0. 时只读取第 0 层。"""
     path = Path(path)
     index = json.loads((path / "model.safetensors.index.json").read_text())
+    # 本地模型只注册本 rank 的专家。先筛选权重名，再在 CPU 上切分 TP 权重。
     shards = {}
-    for name, shard in index["weight_map"].items():
-        if name.startswith(prefix):
-            shards.setdefault(shard, []).append(name)
+    for name, _ in model.named_parameters():
+        shard = index["weight_map"][prefix + name]
+        shards.setdefault(shard, []).append(name)
 
     weights = {}
     for shard, names in shards.items():
         with safe_open(path / shard, framework="pt", device="cpu") as f:
             for name in names:
-                weights[name.removeprefix(prefix)] = f.get_tensor(name).to(device)
+                weight = f.get_tensor(prefix + name)
+                module = model.get_submodule(name.rsplit(".", 1)[0])
+                dim = getattr(module, "tp_dim", None)
+                if dim is not None:
+                    weight = weight.chunk(module.tp_size, dim=dim)[module.tp_rank]
+                weights[name] = weight.to(device)
     # 模型在 meta 上构造，直接绑定权重，避免再分配一份参数。
     model.load_state_dict(weights, strict=True, assign=True)
 

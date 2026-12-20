@@ -29,7 +29,7 @@ def test_route_and_combine():
     torch.testing.assert_close(ids, expected)
     torch.testing.assert_close(weights, scores.softmax(-1))
     # 每个 token 独立计算，验证按专家分组后能回到正确的行。
-    rows = [sum(w * moe.experts[i](row) for w, i in zip(ws, indices))
+    rows = [sum(w * moe.experts[str(i.item())](row) for w, i in zip(ws, indices))
             for row, ws, indices in zip(x, weights, ids)]
     torch.testing.assert_close(moe(x), torch.stack(rows))
 

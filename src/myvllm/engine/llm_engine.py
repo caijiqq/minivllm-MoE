@@ -1,5 +1,5 @@
 import atexit
-import torch.distributed as dist
+import os
 import time
 import torch.multiprocessing as mp
 
@@ -12,12 +12,6 @@ from transformers import AutoTokenizer
 
 def worker_process(config, rank, event):
     """Worker process function that initializes ModelRunner and enters loop."""
-    # FIRST print before any other code
-    import sys
-    import os
-    sys.stdout = os.fdopen(sys.stdout.fileno(), 'w', buffering=1)  # Line buffering
-    sys.stderr = os.fdopen(sys.stderr.fileno(), 'w', buffering=1)
-
     model_runner = ModelRunner(config, rank, event)
     model_runner.loop()
 
@@ -26,6 +20,7 @@ class LLMEngine:
     def __init__(self, config: dict):
         self.config = config
         world_size = config.get("world_size", 1)
+        config["shm_name"] = f"myvllm_{os.getpid()}"
         ctx = mp.get_context("spawn")
         self.processes = []
         self.events = []
@@ -56,6 +51,7 @@ class LLMEngine:
 
 
     def exit(self):
+        atexit.unregister(self.exit)
         self.model_runner.call("exit")
         del self.model_runner
         for process in self.processes:

@@ -37,10 +37,10 @@ uv run python benchmark_decoding.py
 ## What Each Script Does
 
 ```bash
-uv run python main.py --model /path/to/Qwen3-30B-A3B
+uv run python main.py --model /path/to/Qwen3-30B-A3B --world-size 2
 ```
 
-This branch runs the Qwen3-30B-A3B BF16 model with PyTorch experts and the original Triton attention kernels. The full model requires a single GPU with room for 56.9 GiB of weights plus activations and KV cache. On a 48 GiB GPU, use the layer check above. See [SERVING.md](SERVING.md) for the comparison, online service and benchmark.
+This branch runs the Qwen3-30B-A3B BF16 model with PyTorch experts and the original Triton attention kernels. With two visible GPUs, attention and vocabulary use tensor parallelism and each rank owns 64 experts per layer. BF16 weights occupy about 28.45 GiB per rank, plus activations and KV cache. The default single-rank mode can run the layer check on one 48 GiB GPU. See [SERVING.md](SERVING.md) for the comparison, online service and benchmark.
 
 ```bash
 uv run python benchmark_prefilling.py

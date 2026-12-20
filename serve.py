@@ -1,4 +1,4 @@
-"""单进程 Chat Completions 服务。整个服务共用一份模型和一个调度循环。"""
+"""Chat Completions 服务。整个服务共用一份模型和一个调度循环。"""
 import argparse
 import json
 import time
@@ -129,8 +129,9 @@ def main():
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--max-seqs", type=int, default=4)
     parser.add_argument("--max-length", type=int, default=2048)
+    parser.add_argument("--world-size", type=int, choices=[1, 2], default=1)
     args = parser.parse_args()
-    config = build_config(args.model, args.max_seqs, args.max_length)
+    config = build_config(args.model, args.max_seqs, args.max_length, args.world_size)
     if args.max_seqs < 1 or not 2 <= args.max_length <= config["moe"].max_position_embeddings:
         parser.error("检查 --max-seqs 和 --max-length 是否在模型范围内")
 

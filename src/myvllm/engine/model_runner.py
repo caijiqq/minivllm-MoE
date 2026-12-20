@@ -1,6 +1,7 @@
 import math
 import torch
 import pickle
+from copy import copy
 import torch.distributed as dist
 from pathlib import Path
 from multiprocessing.synchronize import Event
@@ -24,13 +25,15 @@ class ModelRunner:
         self.enforce_eager = config.get('enforce_eager', False)
 
         self.rank = rank
-        dist.init_process_group('nccl', "tcp://localhost:12345", world_size=config['world_size'], rank=rank)
         torch.cuda.set_device(rank)
+        dist.init_process_group('nccl', "tcp://localhost:12345", world_size=config['world_size'], rank=rank)
 
         # set model
         path_str = self.config['model_name_or_path']
         model_name = Path(path_str).name
         if 'moe' in config:
+            # TP 改变矩阵形状，避免 GEMM 分段归约时提前舍入到 BF16。
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
             with torch.device("meta"):
                 self.model = Qwen3MoeForCausalLM(config['moe'], self.block_size)
             load_moe_weights(self.model, path_str, f"cuda:{rank}")
@@ -71,30 +74,17 @@ class ModelRunner:
         if not self.enforce_eager:
             self.capture_cudagraph()
 
-        torch.set_default_device(f'cuda:{rank}')
+        if 'moe' not in config:
+            torch.set_default_device(f'cuda:{rank}')
 
-        # IMPORTANT: Set up shared memory and barrier AFTER all model initialization
-        # This ensures both ranks complete warmup/allocation before rank 1 enters its event loop
         if self.world_size > 1:
-            # Synchronize before setting up shared memory
-            dist.barrier()
+            # 主进程创建共享内存，其他进程等创建完成后再打开。
+            name = config["shm_name"]
             if self.rank == 0:
-                # Try to clean up existing shared memory first
-                try:
-                    old_shm = SharedMemory(name='myvllm')
-                    old_shm.close()
-                    old_shm.unlink()
-                except FileNotFoundError:
-                    pass  # Doesn't exist, which is fine
-                self.shm = SharedMemory(name='myvllm', create=True, size=2**20)
-                # Barrier to ensure rank 1 waits until shared memory is created
-                dist.barrier()
-            else:
-                # Wait for rank 0 to create shared memory
-                dist.barrier()
-                self.shm = SharedMemory(name='myvllm')
-                # Don't call self.loop() here - let the spawning code handle it
-                # Otherwise we'll be stuck in an infinite loop during __init__
+                self.shm = SharedMemory(name=name, create=True, size=2**20)
+            dist.barrier()
+            if self.rank != 0:
+                self.shm = SharedMemory(name=name)
 
     # only use read when rank != 0
     def read_shm(self):
@@ -108,8 +98,14 @@ class ModelRunner:
     # only use write when rank == 0
     def write_shm(self, method_name: str, args: tuple):
         assert self.world_size > 1 and self.rank == 0, "write_shm can only be called when world_size > 1 and rank == 0"
-        # encode the length first
-        # Flatten: (method_name, args) where args is a tuple -> (method_name, *args)
+        if method_name == "run":
+            seqs, is_prefill = args
+            if not is_prefill:
+                # Decode 只需 last_token 和页表，重新 Prefill 时仍须发送完整历史。
+                seqs = [copy(seq) for seq in seqs]
+                for seq in seqs:
+                    seq.token_ids = [seq.last_token]
+                args = (seqs, is_prefill)
         data = pickle.dumps((method_name, *args))
         n = len(data)
         self.shm.buf[:4] = n.to_bytes(4, 'little')
@@ -140,7 +136,6 @@ class ModelRunner:
             method_name, args = self.read_shm()
             self.call(method_name, *args) # Unpack args when calling
             if method_name == 'exit':
-                self.exit()
                 break
 
     # will be called by both rank == 0 and rank != 0
@@ -362,6 +357,7 @@ class ModelRunner:
     # run model
     # sample logits
     # reset context
+    @torch.inference_mode()
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
         if is_prefill:
             input_ids = self.prepare_prefill(seqs)

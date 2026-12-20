@@ -1,4 +1,5 @@
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
@@ -21,7 +22,13 @@ class MoE(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.normalize = config.norm_topk_prob
         self.gate = nn.Linear(config.hidden_size, config.num_experts, bias=False)
-        self.experts = nn.ModuleList(Expert(config) for _ in range(config.num_experts))
+        # 两个 rank 都路由全部 token，但只持有自己负责的专家。保留全局编号以匹配 HF。
+        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
+        rank = dist.get_rank() if self.world_size > 1 else 0
+        count = config.num_experts // self.world_size
+        self.experts = nn.ModuleDict({
+            str(i): Expert(config) for i in range(rank * count, (rank + 1) * count)
+        })
 
     def route(self, x):
         # 每行是一个 token，先对所有专家做 softmax，再选 Top-K。
@@ -35,8 +42,13 @@ class MoE(nn.Module):
         weights, ids = self.route(x)
         output = torch.zeros_like(x)
         for i in ids.unique().tolist():
+            if str(i) not in self.experts:
+                continue
             # token 是输入行号，slot 是这个专家在该行 Top-K 中的位置。
             token, slot = torch.where(ids == i)
-            result = self.experts[i](x[token])
+            result = self.experts[str(i)](x[token])
             output.index_add_(0, token, result * weights[token, slot, None])
+        # 即使本卡没有命中专家，也要参加求和。残差由 Decoder 在求和后加一次。
+        if self.world_size > 1:
+            dist.all_reduce(output)
         return output

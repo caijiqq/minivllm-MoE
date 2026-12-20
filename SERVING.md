@@ -1,15 +1,26 @@
 # 从 LLMEngine 到流式服务
 
-这个分支使用 Qwen3-30B-A3B 的原始 BF16 检查点，沿用离线引擎的调度、采样和注意力。当前 MoE 按专家循环计算，只支持单卡 eager 模式。全模型权重约 56.9 GiB，另需 KV 缓存和计算空间。48 GiB 卡请运行下面的单层验证。
+这个分支使用 Qwen3-30B-A3B 的原始 BF16 检查点，沿用离线引擎的调度、采样和注意力。默认单卡，加 `--world-size 2` 会启动两个进程。全模型 BF16 权重约 56.9 GiB，双卡时每卡约 28.45 GiB，另需 KV 缓存和计算空间。
 
-## 在单卡上验证第 0 层
+## 双卡执行
+
+只运行一次入口脚本。LLMEngine 自己启动第二个进程，两个进程共用一组 NCCL 通信。Rank 0 调度、采样并通过共享内存发送批次和页表。Prefill 发送完整输入，Decode 只发送最后一个 token 和必要元数据。
+
+1. 两卡各持有半张词表。Embedding 求和后，每张卡看到相同的 token 隐状态。
+2. 每层 Q/K/V 按输出通道切分，每卡计算 16 个 Q 头和 2 个 KV 头。输出投影按输入通道切分，由 RowParallelLinear 执行 All-Reduce。
+3. 两卡各自对全部 128 个专家做 Top-8 路由。Rank 0 计算专家 0 至 63，Rank 1 计算 64 至 127。按原始路由权重加权后做 All-Reduce，再加残差。不使用 All-to-All。
+4. LM Head 在词表维度分片，Rank 0 收集 logits 后采样。
+
+## 验证第 0 层并运行离线推理
 
 ```bash
-CUDA_VISIBLE_DEVICES="${GPU_ID:?请指定空闲卡}" .venv/bin/python check_layer.py \
-  --model /path/to/Qwen3-30B-A3B --output layer.json
+# GPU_IDS 指定两张空闲卡，例如 2,3。只做单卡单层验证时可改为一张卡并省略 --world-size。
+export CUDA_VISIBLE_DEVICES="${GPU_IDS:?请指定空闲卡}"
+.venv/bin/python check_layer.py --world-size 2 --model /path/to/Qwen3-30B-A3B --output layer.json
+.venv/bin/python main.py --world-size 2 --model /path/to/Qwen3-30B-A3B
 ```
 
-输出文件需使用新路径。对照脚本用 Transformers 4.57.3 的 eager 实现作参考，只读首个分片中的词嵌入和第 0 层。Prefill 使用原有 FlashAttention，Decode 在 256 个已有 token 后写入不连续的新页，并核对完整 KV。比较的是给定相同输入的单层输出，不涉及生成质量。
+输出文件需使用新路径。对照脚本用 Transformers 4.57.3 的 eager 实现作参考，只读首个分片中的词嵌入和第 0 层。Prefill 使用原有 FlashAttention，Decode 在 256 个已有 token 后写入不连续的新页，并核对完整 KV。在两卡上分别逐项核对本次写入的 K/V，再用完整历史对照 HF。双卡时记录两卡中较大的 KV 误差。引擎和对照脚本均关闭 BF16 矩阵乘法中间归约的低精度舍入，模型权重、激活和缓存仍为 BF16。
 
 - `layer.rel_l2` 是完整层输出差的 L2 范数除以参考输出的 L2 范数。每次比较都包含两次残差相加。
 - `topk_set_match` 统计每个 token 选中的专家集合完全相同的比例。注意力舍入可能改变路由边界附近的选择。
@@ -17,10 +28,10 @@ CUDA_VISIBLE_DEVICES="${GPU_ID:?请指定空闲卡}" .venv/bin/python check_laye
 
 ## 启动全模型服务（需要足够显存）
 
-在已安装项目依赖的 Linux 环境下，选择一张空闲 GPU。原版 ModelRunner 即使在单卡也会用 localhost:12345 初始化 NCCL，启动前请确认这个端口和 HTTP 端口都空闲。
+在已安装项目依赖的 Linux 环境下指定两张空闲 GPU。引擎及双卡对照使用 localhost:12345 初始化 NCCL，请依次运行并确保端口空闲。
 
 ```bash
-CUDA_VISIBLE_DEVICES="${GPU_ID:?请指定空闲卡}" .venv/bin/python serve.py \
+CUDA_VISIBLE_DEVICES="${GPU_IDS:?请指定两张空闲卡}" .venv/bin/python serve.py --world-size 2 \
   --model /path/to/Qwen3-30B-A3B --max-seqs 4 --max-length 2048 --port 8001
 ```
 
@@ -68,4 +79,4 @@ curl -N http://127.0.0.1:8001/v1/chat/completions \
 CUDA_VISIBLE_DEVICES='' .venv/bin/python -B -m pytest -q -p no:cacheprovider
 ```
 
-服务测试用确定性的 CPU 输出替代 GPU 前向，执行真实的调度与块管理。服务测试覆盖 JSON、SSE 和中文增量解码。另用小型随机两层 MoE 检查权重加载和最后一个位置的 logits。
+服务测试用确定性的 CPU 输出替代 GPU 前向，执行真实的调度与块管理。服务测试覆盖 JSON、SSE 和中文增量解码。另用小型随机两层 MoE 检查单进程和双进程 Gloo 的权重加载以及最后一个位置的 logits。

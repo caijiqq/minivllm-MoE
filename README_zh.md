@@ -37,10 +37,10 @@ uv run python benchmark_decoding.py
 ## 每个脚本的作用
 
 ```bash
-uv run python main.py --model /path/to/Qwen3-30B-A3B
+uv run python main.py --model /path/to/Qwen3-30B-A3B --world-size 2
 ```
 
-本分支使用 Qwen3-30B-A3B BF16 权重，专家由 PyTorch 逐个计算。保留原有 Triton 注意力和分页 KV 缓存。当前 MoE 只支持单卡，全模型权重约 56.9 GiB，还需要激活和 KV 缓存空间。48 GiB 卡可用上面的命令做单层对照。详见 [单层验证、在线服务和压测](SERVING.md)。
+本分支使用 Qwen3-30B-A3B BF16 权重，专家由 PyTorch 逐个计算。保留原有 Triton 注意力和分页 KV 缓存。双卡模式下，注意力和词表按 TP 切分，每卡每层负责 64 个完整专家。每卡权重约 28.45 GiB，另需激活和 KV 缓存空间。单张 48 GiB 卡可运行上面的单层对照。详见 [单层验证、在线服务和压测](SERVING.md)。
 
 ```bash
 uv run python benchmark_prefilling.py

@@ -12,14 +12,14 @@ from myvllm.sampling_parameters import SamplingParams
 DEFAULT_MODEL = "/data/qiuyuhao/models/Qwen3-30B-A3B"
 
 
-def build_config(path, max_seqs=4, max_length=2048):
+def build_config(path, max_seqs=4, max_length=2048, world_size=1):
     model = AutoConfig.from_pretrained(path, local_files_only=True)
     if model.model_type != "qwen3_moe":
         raise ValueError("请指定 Qwen3-30B-A3B BF16 权重目录")
     return dict(
         model_name_or_path=str(path), moe=model, eos=model.eos_token_id,
         num_layers=model.num_hidden_layers, num_kv_heads=model.num_key_value_heads,
-        head_dim=model.head_dim, block_size=256, world_size=1, enforce_eager=True,
+        head_dim=model.head_dim, block_size=256, world_size=world_size, enforce_eager=True,
         gpu_memory_utilization=0.9, max_num_sequences=max_seqs,
         max_model_length=max_length, max_num_batch_tokens=max_length,
         max_num_batched_tokens=max_length,
@@ -29,12 +29,13 @@ def build_config(path, max_seqs=4, max_length=2048):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--world-size", type=int, choices=[1, 2], default=1)
     args = parser.parse_args()
-    config = build_config(args.model)
+    config = build_config(args.model, world_size=args.world_size)
     llm = LLMEngine(config)
     prompt = llm.tokenizer.apply_chat_template(
         [{"role": "user", "content": "介绍一下杭州。"}],
-        tokenize=False, add_generation_prompt=True,
+        tokenize=False, add_generation_prompt=True, enable_thinking=False,
     )
     params = SamplingParams(temperature=0.6, max_tokens=256, max_model_length=2048)
     print(llm.generate([prompt], params)["text"][0])

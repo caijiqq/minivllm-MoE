@@ -4,6 +4,7 @@ from torch import nn
 
 from myvllm.layers.attention import Attention
 from myvllm.layers.embedding_head import ParallelLMHead, VocabParallelEmbedding
+from myvllm.layers.linear import ColumnParallelLinear, RowParallelLinear
 from myvllm.layers.moe import MoE
 from myvllm.layers.rotary_embedding import apply_rotary_pos_emb
 from myvllm.utils import get_context
@@ -44,13 +45,14 @@ class Qwen3Attention(nn.Module):
         d, h = config.hidden_size, config.head_dim
         heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
         self.head_dim = h
-        self.q_proj = nn.Linear(d, heads * h, bias=False)
-        self.k_proj = nn.Linear(d, kv_heads * h, bias=False)
-        self.v_proj = nn.Linear(d, kv_heads * h, bias=False)
-        self.o_proj = nn.Linear(heads * h, d, bias=False)
+        self.q_proj = ColumnParallelLinear(d, heads * h, bias=False)
+        self.k_proj = ColumnParallelLinear(d, kv_heads * h, bias=False)
+        self.v_proj = ColumnParallelLinear(d, kv_heads * h, bias=False)
+        self.o_proj = RowParallelLinear(heads * h, d, bias=False)
         self.q_norm = RMSNorm(h, config.rms_norm_eps)
         self.k_norm = RMSNorm(h, config.rms_norm_eps)
-        self.attn = Attention(heads, h, num_kv_heads=kv_heads, block_size=block_size)
+        tp = self.q_proj.tp_size
+        self.attn = Attention(heads // tp, h, num_kv_heads=kv_heads // tp, block_size=block_size)
 
     def forward(self, x, rope):
         shape = (len(x), -1, self.head_dim)
