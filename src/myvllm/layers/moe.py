@@ -19,6 +19,7 @@ class Expert(nn.Module):
 class MoE(nn.Module):
     def __init__(self, config):
         super().__init__()
+        self.backend = getattr(config, "moe_backend", "torch")
         self.top_k = config.num_experts_per_tok
         self.normalize = config.norm_topk_prob
         self.gate = nn.Linear(config.hidden_size, config.num_experts, bias=False)
@@ -38,8 +39,7 @@ class MoE(nn.Module):
             weights = weights / weights.sum(dim=-1, keepdim=True)
         return weights.to(x.dtype), ids
 
-    def forward(self, x):
-        weights, ids = self.route(x)
+    def torch_experts(self, x, weights, ids):
         output = torch.zeros_like(x)
         for i in ids.unique().tolist():
             if str(i) not in self.experts:
@@ -48,6 +48,14 @@ class MoE(nn.Module):
             token, slot = torch.where(ids == i)
             result = self.experts[str(i)](x[token])
             output.index_add_(0, token, result * weights[token, slot, None])
+        return output
+
+    def forward(self, x):
+        weights, ids = self.route(x)
+        if self.backend == "triton":
+            output = self.experts(x, weights, ids)
+        else:
+            output = self.torch_experts(x, weights, ids)
         # 即使本卡没有命中专家，也要参加求和。残差由 Decoder 在求和后加一次。
         if self.world_size > 1:
             dist.all_reduce(output)

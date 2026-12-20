@@ -11,6 +11,16 @@
 3. 两卡各自对全部 128 个专家做 Top-8 路由。Rank 0 计算专家 0 至 63，Rank 1 计算 64 至 127。按原始路由权重加权后做 All-Reduce，再加残差。不使用 All-to-All。
 4. LM Head 在词表维度分片，Rank 0 收集 logits 后采样。
 
+## 切换 BF16 专家计算
+
+main.py 和 serve.py 默认使用 `--moe-backend torch`。传入 `--moe-backend triton` 后，
+每层只在加载时将本卡专家的三组权重分别堆叠。PyTorch 按专家编号整理路由、
+用 index_add_ 加权合并，Triton 负责 gate、up、down 三次 Grouped GEMM。
+两条路径共用 Router 和跨卡 All-Reduce。切换后端需要重新加载模型。
+
+分组和网格大小只依赖输入形状，专家实际命中数留在 GPU 上。分组布局在三次投影间复用。
+引擎仍使用 eager 模式，尚未启用整模型 CUDA Graph。
+
 ## 验证第 0 层并运行离线推理
 
 ```bash

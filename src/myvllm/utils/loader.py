@@ -30,6 +30,14 @@ def load_moe_weights(model, path, device, prefix=""):
                 weights[name] = weight.to(device)
     # 模型在 meta 上构造，直接绑定权重，避免再分配一份参数。
     model.load_state_dict(weights, strict=True, assign=True)
+    del weights
+
+    # 逐层替换，打包后释放这一层的分散权重，避免保留两份全模型。
+    from myvllm.layers.moe import MoE
+    for layer in model.modules():
+        if isinstance(layer, MoE) and layer.backend == "triton":
+            from myvllm.layers.grouped_gemm import GroupedExperts
+            layer.experts = GroupedExperts(layer.experts)
 
 
 def default_weight_loader(param, weight):
