@@ -31,6 +31,7 @@ class ModelRunner:
         self.world_size = config['world_size']
         self.enforce_eager = config.get('enforce_eager', False)
 
+        self.attention_dp = getattr(config.get('moe'), 'attention_dp', False)
         self.rank = rank
         torch.cuda.set_device(rank)
         dist.init_process_group('nccl', "tcp://localhost:12345", world_size=config['world_size'], rank=rank)
@@ -167,6 +168,11 @@ class ModelRunner:
         max_model_length = self.config['max_model_length']
         batch_size = max_tokens // max_model_length
         seqs = [Sequence(token_ids=[0]*max_model_length, block_size=self.config['block_size']) for _ in range(batch_size)]
+        if self.attention_dp:
+            # 预热覆盖每张卡都送满一批时的 MoE 临时显存。
+            seqs = [copy(seqs[0]) for _ in range(self.world_size)]
+            for rank, seq in enumerate(seqs):
+                seq.dp_rank = rank
         self.run(seqs, is_prefill=True)
         torch.cuda.empty_cache()
 
@@ -182,7 +188,8 @@ class ModelRunner:
         
         # find parameters to compute kv cache size
         num_layers = self.config['num_layers']
-        num_kv_heads = self.config['num_kv_heads'] // self.world_size
+        tp = 1 if self.attention_dp else self.world_size
+        num_kv_heads = self.config['num_kv_heads'] // tp
         head_dim = self.config['head_dim'] if 'head_dim' in self.config else self.config['hidden_size'] // self.config['num_heads']
 
         # check whether the current free memory can hold at least one block
@@ -239,7 +246,7 @@ class ModelRunner:
     #               │  │  └──── end of seq2 (position 5)
     #               │  └─────── end of seq1 (position 3)
     #               └────────── start (position 0)
-    def prepare_prefill(self, seqs: list[Sequence]) -> torch.Tensor:
+    def prepare_prefill(self, seqs: list[Sequence], pad=0) -> torch.Tensor:
         # length: sum of all input_ids after prefix cache
         input_ids = []
         # length: sum of all input_ids after prefix cache
@@ -272,6 +279,14 @@ class ModelRunner:
                         slot_mappings.extend(list(range(block_id * self.block_size, (block_id+1) * self.block_size)))
                     else:
                         slot_mappings.extend(list(range(block_id * self.block_size, block_id * self.block_size + seq.last_block_num_tokens)))
+        if pad:
+            # 独立的占位序列不影响其他请求的注意力，也不写入 KV。
+            input_ids.extend([0] * pad)
+            slot_mappings.extend([-1] * pad)
+            seqlens_q.append(pad)
+            seqlens_k.append(pad)
+            cu_seqlens_q.append(cu_seqlens_q[-1] + pad)
+            cu_seqlens_k.append(cu_seqlens_k[-1] + pad)
         if cu_seqlens_q[-1] < cu_seqlens_k[-1]:
             # pad block_tables
             all_block_tables = [seq.block_table for seq in seqs]
@@ -296,7 +311,7 @@ class ModelRunner:
 
 
     # prepare input data for decoding
-    def prepare_decode(self, seqs: list[Sequence]) -> torch.Tensor:
+    def prepare_decode(self, seqs: list[Sequence], pad=0) -> torch.Tensor:
         input_ids = []
         context_lens = []   
         slot_mappings = []  
@@ -305,11 +320,13 @@ class ModelRunner:
             input_ids.append(seq.last_token)
             context_lens.append(len(seq))
             slot_mappings.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
-        all_block_tables = [seq.block_table for seq in seqs]
-        max_num_blocks = max(len(bt) for bt in all_block_tables)
-        for i, seq in enumerate(seqs):
-            block_table = seq.block_table + [-1]*(max_num_blocks - len(seq.block_table))
-            block_tables.append(block_table)
+        width = max((len(seq.block_table) for seq in seqs), default=1)
+        for seq in seqs:
+            block_tables.append(seq.block_table + [-1] * (width - len(seq.block_table)))
+        input_ids.extend([0] * pad)
+        context_lens.extend([1] * pad)
+        slot_mappings.extend([-1] * pad)
+        block_tables.extend([[0] * width] * pad)
         input_ids = torch.tensor(input_ids, dtype=torch.long, pin_memory=True).cuda(non_blocking=True)
         set_context(
             is_prefill=False,
@@ -328,7 +345,7 @@ class ModelRunner:
         return torch.tensor([seq.temperature for seq in seqs], dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
 
     @torch.inference_mode()
-    def run_model(self, input_ids: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+    def run_model(self, input_ids: torch.Tensor, is_prefill: bool, counts=None) -> torch.Tensor:
         bs = len(input_ids)
         if is_prefill or self.enforce_eager or bs > self.graph_sizes[-1]:
             hidden = self.model(input_ids)
@@ -349,6 +366,8 @@ class ModelRunner:
             hidden = buf["outputs"][:bs]
 
         # LM Head 和采样只处理真实请求。
+        if counts is not None:
+            return self.model.compute_logits(hidden, counts)
         return self.model.compute_logits(hidden)
 
     # prepare prefill
@@ -358,11 +377,16 @@ class ModelRunner:
     # reset context
     @torch.inference_mode()
     def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
-        if is_prefill:
-            input_ids = self.prepare_prefill(seqs)
-        else:
-            input_ids = self.prepare_decode(seqs)
-        logits = self.run_model(input_ids, is_prefill)
+        local, counts, pad = seqs, None, 0
+        if self.attention_dp:
+            # 共享内存里已有整个调度批次，两个进程都能直接算出相同的通信长度和图档位。
+            batches = [[s for s in seqs if s.dp_rank == r] for r in range(self.world_size)]
+            local = batches[self.rank]
+            counts = [len(batch) for batch in batches]
+            sizes = [sum(map(len, batch)) for batch in batches] if is_prefill else counts
+            pad = max(sizes) - sizes[self.rank]
+        prepare = self.prepare_prefill if is_prefill else self.prepare_decode
+        logits = self.run_model(prepare(local, pad), is_prefill, counts)
         # only sample when rank == 0
         token_ids = None
         if self.rank == 0:
@@ -373,6 +397,8 @@ class ModelRunner:
     @torch.inference_mode()
     def capture_cudagraph(self):
         limit = min(self.config["max_num_sequences"], 512)
+        if self.attention_dp:
+            limit = (limit + 1) // 2
         self.graph_sizes = graph_batch_sizes(limit)
         pages = math.ceil(self.config["max_model_length"] / self.block_size)
         device = f"cuda:{self.rank}"
@@ -393,7 +419,7 @@ class ModelRunner:
         for n in reversed(self.graph_sizes):
             set_context(False, slot_mapping=slots[:n], context_lens=lengths[:n],
                         block_tables=tables[:n])
-            # 两个 rank 按相同顺序预热并捕获，图中包含 TP 和 EP 的 All-Reduce。
+            # 两个 rank 按相同顺序预热并捕获，图中包含逐层集合通信。
             with torch.cuda.stream(stream):
                 self.model(ids[:n])
             graph = torch.cuda.CUDAGraph()

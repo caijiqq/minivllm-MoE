@@ -12,15 +12,17 @@ class AsyncEngine:
     def __init__(self, engine):
         self.engine = engine
         scheduler = engine.scheduler
-        self.reuse_prefix = scheduler.reuse_prefix
-        scheduler.reuse_prefix = False  # 原版 Dense prefill 不支持读取共享前缀
-        blocks = scheduler.block_manager
+        self.shards = getattr(scheduler, "shards", [scheduler])
+        self.reuse_prefix = self.shards[0].reuse_prefix
+        for shard in self.shards:
+            shard.reuse_prefix = False
+        blocks = self.shards[0].block_manager
         self.block_size = blocks.block_size
-        self.max_length = min(engine.config["max_model_length"], scheduler.max_num_batched_tokens,
+        self.max_length = min(engine.config["max_model_length"], self.shards[0].max_num_batched_tokens,
                               len(blocks.blocks) * self.block_size)
         # 保证每条在跑的请求都能生成到上限，KV 块仍由 BlockManager 按需分配。
         slots = len(blocks.blocks) // ceil(self.max_length / self.block_size)
-        self.max_seqs = min(scheduler.max_num_sequences, slots)
+        self.max_seqs = min(scheduler.max_num_sequences, slots * len(self.shards))
         self.pending = deque()
         self.outputs = {}  # Sequence -> asyncio.Queue
         self.worker = ThreadPoolExecutor(max_workers=1)
@@ -82,4 +84,5 @@ class AsyncEngine:
         if self.task is not None:
             await self.task
         self.worker.shutdown()
-        self.engine.scheduler.reuse_prefix = self.reuse_prefix
+        for shard in self.shards:
+            shard.reuse_prefix = self.reuse_prefix

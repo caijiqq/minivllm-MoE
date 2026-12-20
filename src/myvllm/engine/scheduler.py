@@ -41,7 +41,7 @@ class Scheduler:
             self.block_manager.deallocate(seq)
         seq.status = SequenceStatus.FINISHED
 
-    def schedule(self) -> tuple[list[Sequence], bool]:
+    def schedule(self, prefill_only=False) -> tuple[list[Sequence], bool]:
         scheduled_sequences = []
         current_scheduled_tokens = 0
         # An empty schedule is only legitimate when this call freed blocks by
@@ -62,7 +62,7 @@ class Scheduler:
                 current_scheduled_tokens += len(seq)
             else:
                 break
-        if scheduled_sequences:
+        if scheduled_sequences or prefill_only:
             return scheduled_sequences, True
         
         # try schedule for completion from running queue

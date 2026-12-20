@@ -68,13 +68,22 @@ class ParallelLMHead(VocabParallelEmbedding):
 
     # x: [batch_size, seq_len, hidden_size]
     # weight: [vocab_size_per_partition, hidden_size]
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, counts=None) -> torch.Tensor:
         context = get_context()
         if context.is_prefill:
             # cu_seqlens_q = [0, 5, 8, 12]
             # last_indices = [5, 8, 12] - 1 = [4, 7, 11]
             last_token = context.cu_seqlens_q[1:] - 1  # exclude the first element which is 0
             x = x[last_token].contiguous()
+
+        if counts is not None:
+            # 词表仍按 TP 切分。只收集每条请求最后一行，去掉补齐行后按 rank 拼接。
+            n = counts[self.tp_rank]
+            local = x.new_zeros((max(counts), x.size(1)))
+            local[:n].copy_(x[:n])
+            rows = [torch.empty_like(local) for _ in counts]
+            dist.all_gather(rows, local)
+            x = torch.cat([part[:size] for part, size in zip(rows, counts)])
 
         # logits: [batch_size, seq_len, vocab_size_per_partition]
         # F.linear automatically transpose the weight

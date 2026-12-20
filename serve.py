@@ -130,11 +130,12 @@ def main():
     parser.add_argument("--max-seqs", type=int, default=4)
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--world-size", type=int, choices=[1, 2], default=1)
+    parser.add_argument("--attention-dp", action="store_true", help="双卡按请求分配 Attention，MoE 用 AG/RS")
     parser.add_argument("--moe-backend", choices=["torch", "triton"], default="torch")
     parser.add_argument("--enforce-eager", action="store_true", help="关闭 Decode CUDA Graph")
     args = parser.parse_args()
     config = build_config(args.model, args.max_seqs, args.max_length, args.world_size,
-                          args.moe_backend, args.enforce_eager)
+                          args.moe_backend, args.enforce_eager, args.attention_dp)
     if args.max_seqs < 1 or not 2 <= args.max_length <= config["moe"].max_position_embeddings:
         parser.error("检查 --max-seqs 和 --max-length 是否在模型范围内")
 

@@ -20,6 +20,7 @@ class MoE(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.backend = getattr(config, "moe_backend", "torch")
+        self.attention_dp = getattr(config, "attention_dp", False)
         self.top_k = config.num_experts_per_tok
         self.normalize = config.norm_topk_prob
         self.gate = nn.Linear(config.hidden_size, config.num_experts, bias=False)
@@ -51,12 +52,22 @@ class MoE(nn.Module):
         return output
 
     def forward(self, x):
+        if self.attention_dp:
+            # 每张卡只送出自己的 token。汇合后仍按原有全局编号路由。
+            local = x
+            x = local.new_empty((self.world_size * len(local), local.size(1)))
+            dist.all_gather_into_tensor(x, local.contiguous())
         weights, ids = self.route(x)
         if self.backend == "triton":
             output = self.experts(x, weights, ids)
         else:
             output = self.torch_experts(x, weights, ids)
         # 即使本卡没有命中专家，也要参加求和。残差由 Decoder 在求和后加一次。
+        if self.attention_dp:
+            # 对两份专家部分和求和，每张卡只取回自己那段，残差仍在本地加。
+            result = torch.empty_like(local)
+            dist.reduce_scatter_tensor(result, output)
+            return result
         if self.world_size > 1:
             dist.all_reduce(output)
         return output

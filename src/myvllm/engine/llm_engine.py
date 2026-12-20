@@ -5,6 +5,7 @@ import torch.multiprocessing as mp
 
 from myvllm.engine.sequence import Sequence
 from myvllm.engine.scheduler import Scheduler
+from myvllm.engine.dp_scheduler import DPScheduler
 from myvllm.engine.model_runner import ModelRunner
 from myvllm.sampling_parameters import SamplingParams
 from transformers import AutoTokenizer
@@ -39,7 +40,8 @@ class LLMEngine:
         # collective barrier — rank-0 blocks until all worker ranks have joined.
         # The scheduler should only be created after that rendezvous completes.
         # When world_size == 1 there is no barrier and no real dependency.
-        self.scheduler = Scheduler(
+        scheduler = DPScheduler if getattr(config.get("moe"), "attention_dp", False) else Scheduler
+        self.scheduler = scheduler(
             max_num_sequences=config.get("max_num_sequences", 16),
             max_num_batched_tokens=config.get("max_num_batched_tokens", 1024),
             max_cached_blocks=config.get("max_cached_blocks", 1024),

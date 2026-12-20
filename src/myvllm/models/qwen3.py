@@ -45,13 +45,17 @@ class Qwen3Attention(nn.Module):
         d, h = config.hidden_size, config.head_dim
         heads, kv_heads = config.num_attention_heads, config.num_key_value_heads
         self.head_dim = h
-        self.q_proj = ColumnParallelLinear(d, heads * h, bias=False)
-        self.k_proj = ColumnParallelLinear(d, kv_heads * h, bias=False)
-        self.v_proj = ColumnParallelLinear(d, kv_heads * h, bias=False)
-        self.o_proj = RowParallelLinear(heads * h, d, bias=False)
+        # DP 复制完整 Attention，普通 Linear 由现有 loader 直接加载。
+        dp = getattr(config, "attention_dp", False)
+        column = nn.Linear if dp else ColumnParallelLinear
+        row = nn.Linear if dp else RowParallelLinear
+        self.q_proj = column(d, heads * h, bias=False)
+        self.k_proj = column(d, kv_heads * h, bias=False)
+        self.v_proj = column(d, kv_heads * h, bias=False)
+        self.o_proj = row(heads * h, d, bias=False)
         self.q_norm = RMSNorm(h, config.rms_norm_eps)
         self.k_norm = RMSNorm(h, config.rms_norm_eps)
-        tp = self.q_proj.tp_size
+        tp = 1 if dp else self.q_proj.tp_size
         self.attn = Attention(heads // tp, h, num_kv_heads=kv_heads // tp, block_size=block_size)
 
     def forward(self, x, rope):
@@ -81,7 +85,8 @@ class Qwen3MoeModel(nn.Module):
     def __init__(self, config, block_size):
         super().__init__()
         self.config = config
-        self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+        embedding = nn.Embedding if getattr(config, "attention_dp", False) else VocabParallelEmbedding
+        self.embed_tokens = embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             Qwen3MoeDecoderLayer(config, block_size) for _ in range(config.num_hidden_layers)
         )
@@ -104,5 +109,5 @@ class Qwen3MoeForCausalLM(nn.Module):
     def forward(self, input_ids):
         return self.model(input_ids)
 
-    def compute_logits(self, hidden_states):
-        return self.lm_head(hidden_states)
+    def compute_logits(self, hidden_states, counts=None):
+        return self.lm_head(hidden_states, counts)
