@@ -1,4 +1,4 @@
-"""用流式 Chat Completions 做闭环并发或开环 Poisson 压测。只依赖 httpx。"""
+"""用流式 Chat Completions 做闭环并发或开环 Poisson 压测。"""
 import argparse
 import asyncio
 import csv
@@ -12,14 +12,46 @@ from time import perf_counter
 import httpx
 
 
+def bgl_prompts(args):
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
+    # 用一个单 token 的用户消息测出服务端聊天模板的开销。
+    sample = tokenizer.apply_chat_template(
+        [dict(role="user", content="0")], tokenize=True, return_dict=False,
+        add_generation_prompt=True, enable_thinking=False,
+    )
+    budget = args.max_input_tokens - (len(sample) - 1)
+    instruction = "分析以下系统日志，判断是否存在异常，简要说明异常类型和相关组件。\n"
+    if budget <= len(tokenizer.encode(instruction, add_special_tokens=False)):
+        raise ValueError("输入长度不足以容纳 BGL 指令和日志")
+
+    # 按文件大小等分，每段只读窗口所需的部分。首尾可能是半行，第一列为告警标签。
+    path = Path(args.dataset_path)
+    stride = path.stat().st_size // args.num_prompts
+    prompts = []
+    with path.open("rb") as f:
+        for i in range(args.num_prompts):
+            f.seek(i * stride)
+            lines = f.read(min(stride, budget * 8)).splitlines()[1:-1]
+            logs = b"\n".join(line.split(None, 1)[1] for line in lines if line.strip())
+            ids = tokenizer.encode(instruction + logs.decode("utf-8", errors="replace"), add_special_tokens=False)
+            if len(ids) < budget:
+                raise ValueError("BGL 窗口过短，请减小请求数或输入长度")
+            prompts.append(tokenizer.decode(ids[:budget]))
+    random.Random(args.seed).shuffle(prompts)
+    return prompts
+
+
 def make_requests(args):
     # Qwen3 的数字逐位分词。每次换一段数字，避免所有请求共享同一长前缀。
     rng = random.Random(args.seed)
+    prompts = bgl_prompts(args) if getattr(args, "dataset", "random") == "bgl" else None
     requests = []
     for i in range(args.num_prompts):
         n = args.input_len[i % len(args.input_len)]
         limit = args.output_len[i % len(args.output_len)]
-        text = "".join(rng.choices("0123456789", k=n))
+        text = prompts[i] if prompts else "".join(rng.choices("0123456789", k=n))
         body = dict(model=args.model, messages=[dict(role="user", content=text)],
                     temperature=args.temperature, max_tokens=limit, stream=True,
                     stream_options={"include_usage": True})
@@ -100,8 +132,9 @@ async def run(args):
 
         async def send(i):
             body = requests[i]
-            row = dict(index=i, input_digits=len(body["messages"][0]["content"]),
-                       max_tokens=body["max_tokens"], start_s=perf_counter() - start)
+            row = dict(index=i, max_tokens=body["max_tokens"], start_s=perf_counter() - start)
+            if getattr(args, "dataset", "random") == "random":
+                row["input_digits"] = len(body["messages"][0]["content"])
             try:
                 row.update(await measure(client, body))
             except (httpx.HTTPError, ValueError, KeyError) as error:
@@ -151,6 +184,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", default="http://127.0.0.1:8001")
     parser.add_argument("--model", default="Qwen3-30B-A3B")
+    parser.add_argument("--dataset", choices=["random", "bgl"], default="random")
+    parser.add_argument("--dataset-path", help="LogHub 原始 BGL.log")
+    parser.add_argument("--tokenizer", help="按长度筛选时使用的本地 Qwen3 目录")
+    parser.add_argument("--max-input-tokens", type=int, help="含模板的输入长度，BGL 截取日志窗口")
     parser.add_argument("--num-prompts", type=int, default=16)
     parser.add_argument("--input-len", type=int, nargs="+", default=[128], help="用户消息的数字位数，可填多个长度")
     parser.add_argument("--output-len", type=int, nargs="+", default=[32])
@@ -163,6 +200,12 @@ def main():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--output", help="保存到新的 .json 或 .csv 文件")
     args = parser.parse_args()
+    if args.dataset != "random" and not args.dataset_path:
+        parser.error("BGL 需要 --dataset-path")
+    if args.dataset == "bgl" and args.max_input_tokens is None:
+        parser.error("BGL 需要 --max-input-tokens 和 --tokenizer")
+    if args.max_input_tokens is not None and (args.max_input_tokens < 1 or not args.tokenizer or args.dataset == "random"):
+        parser.error("--max-input-tokens 应为正数，限 BGL 且需要 --tokenizer")
     if min(args.num_prompts, args.max_concurrency, *args.input_len, *args.output_len) < 1:
         parser.error("请求数、并发数和输入输出长度应为正数")
     if args.warmup < 0 or not 1e-10 < args.temperature <= 2:
@@ -170,7 +213,10 @@ def main():
     if args.request_rate is not None and args.request_rate <= 0:
         parser.error("请求到达率应为正数")
 
-    rows, elapsed = asyncio.run(run(args))
+    try:
+        rows, elapsed = asyncio.run(run(args))
+    except ValueError as error:
+        parser.error(str(error))
     summary = summarize(rows, elapsed)
     print(json.dumps(summary, indent=2))
     if args.output:

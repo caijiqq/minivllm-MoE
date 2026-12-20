@@ -94,6 +94,18 @@ curl -N http://127.0.0.1:8001/v1/chat/completions \
 - 流内每次采样附带 `token_id`，即使汉字还没拼完整也计一次。其他服务缺少逐 token 标记时，按首个非空文本块计算 TTFT，ITL 和 TPOT 留空。
 - 吞吐按成功请求的 token 数除以整轮墙钟时间。JSON 保存配置、汇总和明细，CSV 保存逐请求明细。两种模式都在终端输出汇总。
 
+### BGL 系统日志
+
+解压 [LogHub BGL](https://github.com/logpai/loghub/tree/master/BGL) 的原始 BGL.log。使用与服务相同的本地 Qwen3 tokenizer。下例要求服务端 `--max-length 8320 --max-seqs 32` 或更高。
+
+```bash
+.venv/bin/python bench_serving.py --dataset bgl --dataset-path data/BGL.log \
+  --tokenizer /path/to/Qwen3-30B-A3B --max-input-tokens 8192 \
+  --num-prompts 64 --max-concurrency 32 --output-len 128 --ignore-eos --output bgl.json
+```
+
+客户端按字节将文件分为等数的不重叠区段，每段取一段连续日志，丢弃边界行和每行第一列的告警标签，添加分析指令并按 token 预算截断。最后一条日志可能不完整。`--seed` 只打乱请求顺序。准备数据在计时前完成，实际输入长度以服务端 usage 为准。此模式用于性能压测，不评估异常检测准确率。
+
 ## CPU 回归
 
 ```bash

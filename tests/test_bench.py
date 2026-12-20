@@ -58,3 +58,32 @@ def test_stream_events():
                 await measure(client, {})
 
     asyncio.run(run())
+
+
+def test_bgl(tmp_path, monkeypatch):
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return [0, 1, 2]  # 1 个内容 token + 2 个模板 token
+
+        def encode(self, text, **kwargs):
+            return list(text)
+
+        def decode(self, ids):
+            return "".join(ids)
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: Tokenizer())
+    path = tmp_path / "BGL.log"
+    path.write_text("ALERT event-A 100\n" * 20 + "ALERT event-B 101\n" * 20)
+    args = SimpleNamespace(dataset="bgl", dataset_path=path, tokenizer="test", num_prompts=2,
+                           seed=42, max_input_tokens=100, input_len=[128], output_len=[32],
+                           model="qwen", temperature=0.6, ignore_eos=True)
+    bodies = make_requests(args)
+    texts = [b["messages"][0]["content"] for b in bodies]
+    assert bodies == make_requests(args)
+    assert all(len(s) == 98 and "ALERT" not in s for s in texts)
+    assert sum("event-A" in s for s in texts) == sum("event-B" in s for s in texts) == 1
+    args.num_prompts = 100
+    with pytest.raises(ValueError, match="窗口过短"):
+        make_requests(args)
