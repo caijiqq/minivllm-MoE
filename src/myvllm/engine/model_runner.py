@@ -14,6 +14,13 @@ from myvllm.layers.sampler import SamplerLayer
 from myvllm.engine.sequence import Sequence
 from myvllm.utils import *
 
+
+def graph_batch_sizes(limit):
+    # 小批次按 2 的幂分档，之后每 16 条一档，同时覆盖非整档的上限。
+    sizes = [1, 2, 4, 8] + list(range(16, limit, 16))
+    return [n for n in sizes if n < limit] + [limit]
+
+
 class ModelRunner:
     def __init__(self, config: dict, rank: int, event: Event | list[Event]):
         self.config = config
@@ -119,10 +126,10 @@ class ModelRunner:
             self.shm.close()
             if self.rank == 0:
                 self.shm.unlink()
+        torch.cuda.synchronize()
         if not self.enforce_eager:
             del self.graphs
             del self.graph_vars
-        torch.cuda.synchronize()
         # Check if process group exists before destroying
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -320,37 +327,29 @@ class ModelRunner:
     def prepare_sample(self, seqs: list[Sequence]) -> None:
         return torch.tensor([seq.temperature for seq in seqs], dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
 
-    # when prefilling, directly compute model forward + logits
-    # when decoding, use cuda graph execution to speed up
-    # allocate input_ids, positions, slot_mapping, context_lens, block_tables, outputs
-    # into graph_variable, and then replay the graph
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, is_prefill: bool) -> torch.Tensor:
-        if is_prefill or self.enforce_eager:
-            # For varlen prefill, keep input_ids as 1D (concatenated tokens)
-            # Do NOT unsqueeze - flash_attn_varlen_func expects 1D input with cu_seqlens
-            hidden_states = self.model(input_ids)
-            logits = self.model.compute_logits(hidden_states)
+        bs = len(input_ids)
+        if is_prefill or self.enforce_eager or bs > self.graph_sizes[-1]:
+            hidden = self.model(input_ids)
         else:
-            bs = input_ids.size(0)
-            context = get_context()
+            # 捕获时从大到小共享内存，回放时选能容纳当前批次的最小图。
+            size = next(n for n in self.graph_sizes if n >= bs)
+            ctx = get_context()
+            buf = self.graph_vars
+            buf["input_ids"][:bs].copy_(input_ids)
+            buf["slot_mapping"][:bs].copy_(ctx.slot_mapping)
+            buf["context_lens"][:bs].copy_(ctx.context_lens)
+            buf["block_tables"][:bs, :ctx.block_tables.size(1)].copy_(ctx.block_tables)
 
-            # finds smallest captured graph that fits the batch size
-            graph = self.graphs[next(bs_ for bs_ in self.graphs.keys() if bs_ >= bs)]
-            vars = self.graph_vars
-            # copy input data into graph variables
-            vars['input_ids'][:bs].copy_(input_ids)
-            vars['slot_mapping'][:bs].fill_(-1)
-            vars['slot_mapping'][:bs].copy_(context.slot_mapping)
-            vars["context_lens"].zero_()
-            vars['context_lens'][:bs].copy_(context.context_lens)
-            vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
-            # replay the graph
-            graph.replay()
-            logits = self.model.compute_logits(vars['outputs'][:bs])
+            # 补齐行不写 KV。长度为 1，避免 PagedAttention 对空序列做归一化。
+            buf["slot_mapping"][bs:size].fill_(-1)
+            buf["context_lens"][bs:size].fill_(1)
+            self.graphs[size].replay()
+            hidden = buf["outputs"][:bs]
 
-        return logits
-
+        # LM Head 和采样只处理真实请求。
+        return self.model.compute_logits(hidden)
 
     # prepare prefill
     # prepare sample
@@ -371,63 +370,37 @@ class ModelRunner:
         reset_context()
         return token_ids
 
-    # capture the CUDA graph:
-    # pre-allocation at maximum sizes: allocated onece and reuse for all graphs
-    # capture for different common batch sizes: [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
-    # with torch.cuda.graph(graph, self.graph_pool):
-    #        run model() and exact sequence of CUDA kernels for running self.model() will be captured
-    # (later use graph.replay() to run the captured graph)
     @torch.inference_mode()
-    def capture_cudagraph(self) -> None:
-        max_bs = self.config['max_num_seqs']
-        max_len = self.config['max_model_length']
-        max_num_blocks = math.ceil(max_len / self.block_size)
-        # for decoding, input is always of shape (batch_size, 1)
-        input_ids = torch.zeros(max_bs, dtype=torch.long, device=f'cuda:{self.rank}')
-        # for paged attention
-        # where to write new KV values in the cache
-        slot_mapping = torch.zeros(max_bs, dtype=torch.long, device=f'cuda:{self.rank}')
-        # how many tokens each sequence has processed
-        context_lens = torch.zeros(max_bs, dtype=torch.long, device=f'cuda:{self.rank}')
-        # where to read KV values in the cache
-        block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32, device=f'cuda:{self.rank}')
-        # output logits
-        outputs = torch.zeros(max_bs, self.config['vocab_size'], device=f'cuda:{self.rank}')
+    def capture_cudagraph(self):
+        limit = min(self.config["max_num_sequences"], 512)
+        self.graph_sizes = graph_batch_sizes(limit)
+        pages = math.ceil(self.config["max_model_length"] / self.block_size)
+        device = f"cuda:{self.rank}"
+        width = self.model.lm_head.weight.size(1)
 
-        # graphs to be captured for different batch sizes
-        batch_sizes = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        # 图记录的是地址。每次 Decode 只改内容，RoPE 位置由 context_lens 推出。
+        ids = torch.zeros(limit, dtype=torch.long, device=device)
+        slots = torch.full_like(ids, -1)
+        lengths = torch.ones_like(ids)
+        tables = torch.zeros(limit, pages, dtype=torch.int32, device=device)
+        outputs = torch.empty(limit, width, dtype=self.default_dtype, device=device)
+        self.graph_vars = dict(input_ids=ids, slot_mapping=slots, context_lens=lengths,
+                               block_tables=tables, outputs=outputs)
         self.graphs = {}
-        graph_pool = None
-
-        for batch_size in reversed(batch_sizes):
+        pool = None
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        for n in reversed(self.graph_sizes):
+            set_context(False, slot_mapping=slots[:n], context_lens=lengths[:n],
+                        block_tables=tables[:n])
+            # 两个 rank 按相同顺序预热并捕获，图中包含 TP 和 EP 的 All-Reduce。
+            with torch.cuda.stream(stream):
+                self.model(ids[:n])
             graph = torch.cuda.CUDAGraph()
-            set_context(
-                is_prefill=False,
-                cu_seqlens_q=None,
-                cu_seqlens_k=None,
-                max_seqlen_q=0,
-                max_seqlen_k=0,
-                slot_mapping=slot_mapping[:batch_size],
-                context_lens=context_lens[:batch_size],
-                block_tables=block_tables[:batch_size],
-            )
-            outputs[:batch_size] = self.model(input_ids[:batch_size])
-
-            with torch.cuda.graph(graph, graph_pool):
-                outputs[:batch_size] = self.model(input_ids[:batch_size])
-                if graph_pool is None:
-                    graph_pool = graph.pool()
-            # store the captured graph
-            self.graphs[batch_size] = graph
-
-            # make sure that the capture is done before resetting and next capture
-            torch.cuda.synchronize()
-            reset_context()
-
-        self.graph_vars = dict(
-            input_ids=input_ids,
-            slot_mapping=slot_mapping,
-            context_lens=context_lens,
-            block_tables=block_tables,
-            outputs=outputs,
-        )
+            with torch.cuda.graph(graph, pool=pool, stream=stream):
+                outputs[:n].copy_(self.model(ids[:n]))
+            if pool is None:
+                pool = graph.pool()
+            self.graphs[n] = graph
+        reset_context()
+        print(f"[Rank {self.rank}] Decode CUDA Graph batches: {self.graph_sizes}")

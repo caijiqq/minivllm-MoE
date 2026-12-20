@@ -19,7 +19,16 @@ main.py 和 serve.py 默认使用 `--moe-backend torch`。传入 `--moe-backend 
 两条路径共用 Router 和跨卡 All-Reduce。切换后端需要重新加载模型。
 
 分组和网格大小只依赖输入形状，专家实际命中数留在 GPU 上。分组布局在三次投影间复用。
-引擎仍使用 eager 模式，尚未启用整模型 CUDA Graph。
+
+## Decode CUDA Graph
+
+- `--moe-backend triton` 在启动时捕获 Decode 的模型前向，包含 Attention、MoE 和双卡 All-Reduce。
+- 加上 `--enforce-eager` 可用同一套 Triton 算子做 Eager 对照。默认的 torch 后端始终走 Eager。
+- Prefill、LM Head、采样及调度都在图外。批次上限为 32 时捕获 1、2、4、8、16、32 六档。
+  每步选能容纳真实批次的最小图，更新 token、长度、KV 写入位置和页表。
+  补齐行不写 KV，也不参与采样。超过 512 条的批次回退 Eager。
+
+分档捕获与共享内存池的思路参考 [nano-vLLM ModelRunner](https://github.com/GeeeekExplorer/nano-vllm/blob/main/nanovllm/engine/model_runner.py)。
 
 ## 验证第 0 层并运行离线推理
 

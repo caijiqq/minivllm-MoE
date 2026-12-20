@@ -12,7 +12,7 @@ from myvllm.sampling_parameters import SamplingParams
 DEFAULT_MODEL = "/data/qiuyuhao/models/Qwen3-30B-A3B"
 
 
-def build_config(path, max_seqs=4, max_length=2048, world_size=1, moe_backend="torch"):
+def build_config(path, max_seqs=4, max_length=2048, world_size=1, moe_backend="torch", enforce_eager=False):
     model = AutoConfig.from_pretrained(path, local_files_only=True)
     if model.model_type != "qwen3_moe":
         raise ValueError("请指定 Qwen3-30B-A3B BF16 权重目录")
@@ -20,7 +20,9 @@ def build_config(path, max_seqs=4, max_length=2048, world_size=1, moe_backend="t
     return dict(
         model_name_or_path=str(path), moe=model, eos=model.eos_token_id,
         num_layers=model.num_hidden_layers, num_kv_heads=model.num_key_value_heads,
-        head_dim=model.head_dim, block_size=256, world_size=world_size, enforce_eager=True,
+        head_dim=model.head_dim, block_size=256, world_size=world_size,
+        # 逐专家循环会把路由结果读回 CPU，只对 Triton 后端启用图。
+        enforce_eager=enforce_eager or moe_backend == "torch",
         gpu_memory_utilization=0.9, max_num_sequences=max_seqs,
         max_model_length=max_length, max_num_batch_tokens=max_length,
         max_num_batched_tokens=max_length,
@@ -32,8 +34,10 @@ def main():
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--world-size", type=int, choices=[1, 2], default=1)
     parser.add_argument("--moe-backend", choices=["torch", "triton"], default="torch")
+    parser.add_argument("--enforce-eager", action="store_true", help="关闭 Decode CUDA Graph")
     args = parser.parse_args()
-    config = build_config(args.model, world_size=args.world_size, moe_backend=args.moe_backend)
+    config = build_config(args.model, world_size=args.world_size, moe_backend=args.moe_backend,
+                          enforce_eager=args.enforce_eager)
     llm = LLMEngine(config)
     prompt = llm.tokenizer.apply_chat_template(
         [{"role": "user", "content": "介绍一下杭州。"}],
