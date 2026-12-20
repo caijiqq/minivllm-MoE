@@ -17,7 +17,7 @@ class Expert(nn.Module):
 
 
 class MoE(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, layer_idx=0):
         super().__init__()
         self.backend = getattr(config, "moe_backend", "torch")
         self.attention_dp = getattr(config, "attention_dp", False)
@@ -28,9 +28,13 @@ class MoE(nn.Module):
         self.world_size = dist.get_world_size() if dist.is_initialized() else 1
         rank = dist.get_rank() if self.world_size > 1 else 0
         count = config.num_experts // self.world_size
-        self.experts = nn.ModuleDict({
-            str(i): Expert(config) for i in range(rank * count, (rank + 1) * count)
-        })
+        self.first = rank * count
+        layout = getattr(config, "expert_map", None)
+        self.order = layout[layer_idx] if layout is not None else None
+        # 按物理槽位选出本卡的逻辑专家，字典的键仍与 HF 权重名一致。
+        order = self.order if self.order is not None else range(config.num_experts)
+        local = order[self.first:self.first + count]
+        self.experts = nn.ModuleDict({str(i): Expert(config) for i in local})
 
     def route(self, x):
         # 每行是一个 token，先对所有专家做 softmax，再选 Top-K。
@@ -59,6 +63,9 @@ class MoE(nn.Module):
             dist.all_gather_into_tensor(x, local.contiguous())
         weights, ids = self.route(x)
         if self.backend == "triton":
+            # Router 保留原编号和 Top-K 顺序，只有连续存放的 Triton 权重需要换号。
+            if self.order is not None:
+                ids = self.logical_to_slot[ids]
             output = self.experts(x, weights, ids)
         else:
             output = self.torch_experts(x, weights, ids)

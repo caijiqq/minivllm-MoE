@@ -69,12 +69,12 @@ class Qwen3Attention(nn.Module):
 
 
 class Qwen3MoeDecoderLayer(nn.Module):
-    def __init__(self, config, block_size):
+    def __init__(self, config, block_size, layer_idx=0):
         super().__init__()
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.self_attn = Qwen3Attention(config, block_size)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.mlp = MoE(config)
+        self.mlp = MoE(config, layer_idx)
 
     def forward(self, x, rope):
         x = x + self.self_attn(self.input_layernorm(x), rope)
@@ -88,7 +88,7 @@ class Qwen3MoeModel(nn.Module):
         embedding = nn.Embedding if getattr(config, "attention_dp", False) else VocabParallelEmbedding
         self.embed_tokens = embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
-            Qwen3MoeDecoderLayer(config, block_size) for _ in range(config.num_hidden_layers)
+            Qwen3MoeDecoderLayer(config, block_size, i) for i in range(config.num_hidden_layers)
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 

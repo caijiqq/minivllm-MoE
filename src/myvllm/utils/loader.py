@@ -38,6 +38,10 @@ def load_moe_weights(model, path, device, prefix=""):
         if isinstance(layer, MoE) and layer.backend == "triton":
             from myvllm.layers.grouped_gemm import GroupedExperts
             layer.experts = GroupedExperts(layer.experts)
+            if layer.order is not None:
+                layer.experts.first = layer.first
+                slots = torch.tensor(layer.order, device=device).argsort()
+                layer.register_buffer("logical_to_slot", slots, persistent=False)
 
 
 def default_weight_loader(param, weight):
