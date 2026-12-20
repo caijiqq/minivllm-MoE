@@ -61,22 +61,16 @@ class LLMEngine:
         for process in self.processes:
             process.join()
 
-    # call scheduler to schedule the next batch
-    # return scheduled sequences and whether it is for prefilling
-    # call model_runner.run() to run the model
-    # call postprocessor to process the outputs and update sequences and update block manager
+    def step_sequences(self) -> tuple[list[Sequence], bool]:
+        """在线和离线共用一步推理。每条参与的序列都新增一个 token。"""
+        seqs, is_prefill = self.scheduler.schedule()
+        if seqs:
+            outputs = self.model_runner.call("run", seqs, is_prefill)
+            self.scheduler.postprocess(seqs, outputs.cpu().tolist())
+        return seqs, is_prefill
+
     def step(self) -> tuple[list[tuple[int, list[int]]], int, bool]:
-        scheduled_sequences, is_prefill = self.scheduler.schedule()
-        num_processed_tokens = 0
-        if not scheduled_sequences:
-            return [], num_processed_tokens, is_prefill
-        # run the model
-        outputs = self.model_runner.call("run", scheduled_sequences, is_prefill)
-        # Move outputs to CPU and convert them to a list
-        if outputs is not None:
-            outputs = outputs.cpu().tolist()
-        # postprocess the outputs
-        self.scheduler.postprocess(scheduled_sequences, outputs)
+        scheduled_sequences, is_prefill = self.step_sequences()
 
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in scheduled_sequences if seq.is_finished]
         num_processed_tokens = sum(len(seq) for seq in scheduled_sequences) if is_prefill else len(scheduled_sequences)

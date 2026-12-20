@@ -13,6 +13,7 @@ class Scheduler:
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.eos = eos
+        self.reuse_prefix = True
 
 
     def is_finished(self):
@@ -31,6 +32,14 @@ class Scheduler:
             )
         self.waiting.append(sequence)
 
+    def abort(self, seq: Sequence):
+        """只在两个调度步之间取消请求。"""
+        if seq in self.waiting:
+            self.waiting.remove(seq)
+        elif seq in self.running:
+            self.running.remove(seq)
+            self.block_manager.deallocate(seq)
+        seq.status = SequenceStatus.FINISHED
 
     def schedule(self) -> tuple[list[Sequence], bool]:
         scheduled_sequences = []
@@ -43,6 +52,9 @@ class Scheduler:
             seq = self.waiting[0]
             if self.block_manager.can_allocate(seq) and len(seq) + current_scheduled_tokens <= self.max_num_batched_tokens:
                 seq = self.waiting.popleft() # remove from waiting
+                if not self.reuse_prefix:
+                    # 原版 Dense prefill 只看本次输入，不能跳过其他请求已缓存的前缀。
+                    self.block_manager.hash_to_block_id.clear()
                 self.block_manager.allocate(seq)
                 seq.status = SequenceStatus.RUNNING
                 self.running.append(seq)

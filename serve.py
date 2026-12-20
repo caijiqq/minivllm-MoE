@@ -1,0 +1,144 @@
+"""单进程 Chat Completions 服务。整个服务共用一份模型和一个调度循环。"""
+import argparse
+import json
+import time
+import uuid
+from contextlib import aclosing, asynccontextmanager
+from typing import Literal
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from myvllm.engine.async_engine import AsyncEngine
+from myvllm.sampling_parameters import SamplingParams
+
+
+class Message(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class ChatRequest(BaseModel):
+    model: str
+    messages: list[Message] = Field(min_length=1)
+    max_tokens: int = Field(default=64, gt=0)
+    temperature: float = Field(default=0.6, gt=1e-10, le=2)
+    stream: bool = False
+    stream_options: dict | None = None
+    ignore_eos: bool = False  # 压测时可固定输出长度
+
+
+def create_app(engine, name="Qwen3-0.6B"):
+    tokenizer = engine.tokenizer
+    driver = AsyncEngine(engine)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            await driver.close()
+
+    app = FastAPI(lifespan=lifespan)
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    @app.get("/v1/models")
+    async def models():
+        return {"object": "list", "data": [
+            {"id": name, "object": "model", "created": 0, "owned_by": "minivllm"}
+        ]}
+
+    @app.post("/v1/chat/completions")
+    async def chat(body: ChatRequest, request: Request):
+        if body.model != name:
+            raise HTTPException(404, f"模型名应为 {name}")
+        ids = tokenizer.apply_chat_template(
+            [msg.model_dump() for msg in body.messages], tokenize=True, return_dict=False,
+            add_generation_prompt=True, enable_thinking=False,
+        )
+        if not ids or len(ids) + body.max_tokens > driver.max_length:
+            raise HTTPException(400, "输入加 max_tokens 超出上下文长度")
+
+        meta = dict(id="chatcmpl-" + uuid.uuid4().hex, created=int(time.time()), model=name)
+        tokens = []
+        params = SamplingParams(temperature=body.temperature, max_tokens=body.max_tokens,
+                                ignore_eos=body.ignore_eos)
+        output = driver.generate(ids, params)
+
+        def decode():
+            return tokenizer.decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+
+        def usage():
+            return dict(prompt_tokens=len(ids), completion_tokens=len(tokens),
+                        total_tokens=len(ids) + len(tokens))
+
+        def finish_reason():
+            eos = not body.ignore_eos and tokens[-1] == engine.scheduler.eos
+            return "stop" if eos else "length"
+
+        if not body.stream:
+            async with aclosing(output):
+                async for token in output:
+                    if await request.is_disconnected():
+                        return
+                    tokens.append(token)
+            message = dict(role="assistant", content=decode())
+            choice = dict(index=0, message=message, finish_reason=finish_reason())
+            return dict(**meta, object="chat.completion", choices=[choice], usage=usage())
+
+        def event(choices, **extra):
+            data = dict(**meta, object="chat.completion.chunk", choices=choices, **extra)
+            return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
+
+        async def stream():
+            yield event([dict(index=0, delta={"role": "assistant"}, finish_reason=None)])
+            sent = 0
+            async with aclosing(output):
+                async for token in output:
+                    tokens.append(token)
+                    # 一个汉字可能跨多个 token。等字节完整后再输出新增文字。
+                    text = decode().rstrip("\ufffd")
+                    delta = {"content": text[sent:]}
+                    sent = len(text)
+                    # 每次采样一个事件，token_id 让压测端区分采样和纯协议事件。
+                    yield event([dict(index=0, delta=delta, finish_reason=None)], token_id=token)
+            tail = decode()[sent:]
+            delta = {"content": tail} if tail else {}
+            yield event([dict(index=0, delta=delta, finish_reason=finish_reason())])
+            if (body.stream_options or {}).get("include_usage"):
+                yield event([], usage=usage())
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(stream(), media_type="text/event-stream")
+
+    return app
+
+
+def main():
+    from main import config
+    from myvllm.engine.llm_engine import LLMEngine
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default=config["model_name_or_path"])
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8001)
+    parser.add_argument("--max-seqs", type=int, default=4)
+    parser.add_argument("--max-length", type=int, default=2048)
+    args = parser.parse_args()
+    if args.max_seqs < 1 or not 2 <= args.max_length <= config["max_position"]:
+        parser.error("检查 --max-seqs 和 --max-length 是否在模型范围内")
+
+    # 沿用 main.py 的 Dense 模型配置，预热和调度使用同一个 token 预算。
+    engine = LLMEngine(dict(config, model_name_or_path=args.model,
+                            max_num_sequences=args.max_seqs, max_model_length=args.max_length,
+                            max_num_batch_tokens=args.max_length, max_num_batched_tokens=args.max_length))
+    uvicorn.run(create_app(engine), host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

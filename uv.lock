@@ -1248,8 +1248,12 @@ name = "myvllm"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "pydantic" },
     { name = "torch" },
     { name = "transformers" },
+    { name = "uvicorn" },
     { name = "vllm" },
     { name = "xxhash" },
 ]
@@ -1271,10 +1275,14 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "black", marker = "extra == 'dev'" },
+    { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "isort", marker = "extra == 'dev'" },
+    { name = "pydantic", specifier = ">=2" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "torch" },
     { name = "transformers" },
+    { name = "uvicorn", specifier = ">=0.30" },
     { name = "vllm", specifier = ">=0.15.0" },
     { name = "xxhash" },
 ]
