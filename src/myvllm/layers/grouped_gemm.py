@@ -5,6 +5,8 @@ import triton.language as tl
 from torch import nn
 from torch.nn import functional as F
 
+from .dispatch import fused_dispatch
+
 
 @triton.jit
 def _grouped_gemm(X, W, Y, Offsets, TileEnds, Owners,
@@ -34,12 +36,37 @@ def _grouped_gemm(X, W, Y, Offsets, TileEnds, Owners,
 
 
 def grouped_gemm(x, weight, offsets, tile_ends, owners, bm):
-    # W 为 [本地专家数, 输出维度, 输入维度]。其他 rank 的行保持为零。
+    # W 为 [本地专家数, 输出维度, 输入维度]。未使用的尾行保持为零。
     e, n, k = weight.shape
     y = x.new_zeros((x.size(0), n))
     grid = (owners.numel(), triton.cdiv(n, 128))
     _grouped_gemm[grid](x, weight, y, offsets, tile_ends, owners, e, n, k, bm, 128, 64)
     return y
+
+
+@triton.jit
+def _combine(Rows, Weights, Inverse, Out,
+             K: tl.constexpr, D: tl.constexpr, BLOCK: tl.constexpr):
+    token = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for slot in tl.static_range(K):
+        i = token * K + slot
+        row = tl.load(Inverse + i)
+        weight = tl.load(Weights + i).to(tl.float32)
+        local = row >= 0
+        x = tl.load(Rows + row * D + col, mask=local & (col < D), other=0.)
+        acc += x.to(tl.float32) * weight
+    tl.store(Out + token * D + col, acc, mask=col < D)
+
+
+def fused_combine(rows, weights, inverse):
+    tokens, k = weights.shape
+    d = rows.size(1)
+    out = rows.new_empty((tokens, d))
+    grid = (tokens, triton.cdiv(d, 256))
+    _combine[grid](rows, weights, inverse, out, k, d, 256)
+    return out
 
 
 class GroupedExperts(nn.Module):
@@ -52,28 +79,11 @@ class GroupedExperts(nn.Module):
             self.register_buffer(name, torch.stack(tensors))
 
     def forward(self, x, weights, ids):
-        # 排序前的扁平下标是 token * top_k + slot。
-        expert, order = ids.flatten().sort()
-        token = order // ids.size(1)
-        count = self.gate_proj.size(0)
-        boundaries = torch.arange(self.first, self.first + count + 1, device=x.device)
-        offsets = torch.searchsorted(expert, boundaries, out_int32=True)
-
-        # 每个专家单独向上取整。预留每个专家最多一个尾块，避免读回 GPU 上的块数。
-        bm = 16 if x.size(0) <= 128 else 64
-        tiles = (offsets.diff() + bm - 1) // bm
-        tile_ends = tiles.cumsum(0, dtype=torch.int32)
-        capacity = triton.cdiv(ids.numel(), bm) + count
-        tile = torch.arange(capacity, device=x.device, dtype=torch.int32)
-        owners = torch.searchsorted(tile_ends, tile, right=True, out_int32=True)
-        layout = (offsets, tile_ends, owners, bm)
-
-        rows = x.index_select(0, token)
+        rows, inverse, layout = fused_dispatch(x, ids, self.first, self.gate_proj.size(0))
         gate = grouped_gemm(rows, self.gate_proj, *layout)
         up = grouped_gemm(rows, self.up_proj, *layout)
         del rows
         hidden = F.silu(gate) * up
         del gate, up
         result = grouped_gemm(hidden, self.down_proj, *layout)
-        result.mul_(weights.flatten()[order, None])
-        return torch.zeros_like(x).index_add_(0, token, result)
+        return fused_combine(result, weights, inverse)

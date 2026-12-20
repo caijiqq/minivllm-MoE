@@ -14,11 +14,13 @@
 ## 切换 BF16 专家计算
 
 main.py 和 serve.py 默认使用 `--moe-backend torch`。传入 `--moe-backend triton` 后，
-每层只在加载时将本卡专家的三组权重分别堆叠。PyTorch 按专家编号整理路由、
-用 index_add_ 加权合并，Triton 负责 gate、up、down 三次 Grouped GEMM。
+每层只在加载时将本卡专家的三组权重分别堆叠。Triton Dispatch 先统计本卡各专家的命中数，
+再计算行偏移和 GEMM 行块，最后在搬运 token 时写出逆置换。非本卡槽位记为 -1。
+同一专家内的行顺序可变，Combine 通过逆置换按原始 Top-K 顺序读取 down 投影结果，
+按原始 Top-K 权重做 FP32 加权求和，最后一次写回 BF16。与原来逐次 BF16 累加可能存在舍入差异。
 两条路径共用 Router 和跨卡 All-Reduce。切换后端需要重新加载模型。
 
-分组和网格大小只依赖输入形状，专家实际命中数留在 GPU 上。分组布局在三次投影间复用。
+预留空间和网格大小只依赖输入形状，专家实际命中数留在 GPU 上。分组布局在三次投影间复用。
 
 ## Decode CUDA Graph
 
