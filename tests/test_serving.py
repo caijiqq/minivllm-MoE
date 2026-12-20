@@ -17,11 +17,11 @@ class TinyTokenizer:
 def test_chat():
     engine = make_engine()
     engine.tokenizer = TinyTokenizer()
-    body = dict(model="Qwen3-0.6B", messages=[dict(role="user", content="你好")], max_tokens=3)
+    body = dict(model="Qwen3-30B-A3B", messages=[dict(role="user", content="你好")], max_tokens=3)
     path = "/v1/chat/completions"
     with TestClient(create_app(engine)) as client:
         assert client.get("/health").status_code == 200
-        assert client.get("/v1/models").json()["data"][0]["id"] == "Qwen3-0.6B"
+        assert client.get("/v1/models").json()["data"][0]["id"] == "Qwen3-30B-A3B"
         assert client.post(path, json=dict(body, model="unknown")).status_code == 404
         assert client.post(path, json=dict(body, max_tokens=20)).status_code == 400
         assert client.post(path, json=dict(body, temperature=0)).status_code == 422

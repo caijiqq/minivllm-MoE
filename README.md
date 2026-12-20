@@ -24,8 +24,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 # Sync dependencies
 uv sync
 
-# Run the main inference engine
-uv run python main.py
+# Verify one BF16 decoder layer on one GPU
+uv run python check_layer.py --model /path/to/Qwen3-30B-A3B
 
 # Run prefilling benchmark
 uv run python benchmark_prefilling.py
@@ -34,24 +34,13 @@ uv run python benchmark_prefilling.py
 uv run python benchmark_decoding.py
 ```
 
-To run multi-GPU setting, simply change world_size to n > 1 in config in main.py
-
 ## What Each Script Does
 
 ```bash
-uv run python main.py
+uv run python main.py --model /path/to/Qwen3-30B-A3B
 ```
 
-This is the main inference engine demo
-
-Demonstrates the complete LLM inference pipeline using a custom engine implementation:
-- Create a small version of Qwen3 with random initialization
-- Creates 60 chat prompts (2 base prompts repeated 30 times each)
-- Processes them through the custom LLM engine with batch processing
-- Uses paged attention and KV cache management for efficient inference
-- Generates up to 256 tokens per prompt with temperature sampling
-
-This showcases how the custom vLLM implementation handles batched text generation with memory-efficient attention.
+This branch runs the Qwen3-30B-A3B BF16 model with PyTorch experts and the original Triton attention kernels. The full model requires a single GPU with room for 56.9 GiB of weights plus activations and KV cache. On a 48 GiB GPU, use the layer check above. See [SERVING.md](SERVING.md) for the comparison, online service and benchmark.
 
 ```bash
 uv run python benchmark_prefilling.py

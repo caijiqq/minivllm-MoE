@@ -30,7 +30,7 @@ class ChatRequest(BaseModel):
     ignore_eos: bool = False  # 压测时可固定输出长度
 
 
-def create_app(engine, name="Qwen3-0.6B"):
+def create_app(engine, name="Qwen3-30B-A3B"):
     tokenizer = engine.tokenizer
     driver = AsyncEngine(engine)
 
@@ -120,23 +120,21 @@ def create_app(engine, name="Qwen3-0.6B"):
 
 
 def main():
-    from main import config
+    from main import DEFAULT_MODEL, build_config
     from myvllm.engine.llm_engine import LLMEngine
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default=config["model_name_or_path"])
+    parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--max-seqs", type=int, default=4)
     parser.add_argument("--max-length", type=int, default=2048)
     args = parser.parse_args()
-    if args.max_seqs < 1 or not 2 <= args.max_length <= config["max_position"]:
+    config = build_config(args.model, args.max_seqs, args.max_length)
+    if args.max_seqs < 1 or not 2 <= args.max_length <= config["moe"].max_position_embeddings:
         parser.error("检查 --max-seqs 和 --max-length 是否在模型范围内")
 
-    # 沿用 main.py 的 Dense 模型配置，预热和调度使用同一个 token 预算。
-    engine = LLMEngine(dict(config, model_name_or_path=args.model,
-                            max_num_sequences=args.max_seqs, max_model_length=args.max_length,
-                            max_num_batch_tokens=args.max_length, max_num_batched_tokens=args.max_length))
+    engine = LLMEngine(config)
     uvicorn.run(create_app(engine), host=args.host, port=args.port)
 
 

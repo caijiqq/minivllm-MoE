@@ -6,7 +6,8 @@ from pathlib import Path
 from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 
-from myvllm.models.qwen3 import Qwen3ForCausalLM
+from myvllm.models.qwen3 import Qwen3MoeForCausalLM
+from myvllm.utils.loader import load_moe_weights, load_weights_from_checkpoint
 from myvllm.models.llama import LlamaForCausalLM
 from myvllm.layers.sampler import SamplerLayer
 from myvllm.engine.sequence import Sequence
@@ -29,60 +30,35 @@ class ModelRunner:
         # set model
         path_str = self.config['model_name_or_path']
         model_name = Path(path_str).name
-        match model_name:
-            case 'Qwen3-0.6B':
-                self.model = Qwen3ForCausalLM(
-                    vocab_size=config['vocab_size'],
-                    hidden_size=config['hidden_size'],
-                    num_heads=config['num_heads'],
-                    head_dim=config['head_dim'],
-                    scale=config['scale'],
-                    num_kv_heads=config['num_kv_heads'],
-                    rms_norm_epsilon=config['rms_norm_epsilon'],
-                    qkv_bias=config['qkv_bias'],
-                    base=config['base'],
-                    max_position=config['max_position'],
-                    intermediate_size=config['intermediate_size'],
-                    ffn_bias=config['ffn_bias'],
-                    num_layers=config['num_layers'],
-                    tie_word_embeddings=config['tie_word_embeddings'],
-                    block_size=self.block_size,
-                )
-            case 'Llama-3.2-1B-Instruct':
-                self.model = LlamaForCausalLM(
-                    vocab_size=config['vocab_size'],
-                    hidden_size=config['hidden_size'],
-                    head_dim=config['head_dim'],
-                    num_qo_heads=config['num_qo_heads'],
-                    num_kv_heads=config['num_kv_heads'],
-                    has_attn_bias=config['has_attn_bias'],
-                    rms_norm_epsilon=config['rms_norm_epsilon'],
-                    rope_base=config['rope_base'],
-                    max_position_embeddings=config['max_position_embeddings'],
-                    intermediate_size=config['intermediate_size'],
-                    ffn_bias=config['ffn_bias'],
-                    num_layers=config['num_layers'],
-                    block_size=self.block_size,
-                    tie_word_embeddings=config['tie_word_embeddings'],
-                )
-            case _:
-                raise Exception(f"Unsupported model: {config['model_name_or_path']}")
-
-        # Load weights in GPU (model moved to GPU before loading weights)
-        self.model = self.model.cuda(rank)
-
-        # Load pretrained weights if model_name_or_path is provided
-        if config.get('model_name_or_path'):
-            from myvllm.utils.loader import load_weights_from_checkpoint
-            load_weights_from_checkpoint(self.model, config['model_name_or_path'])
-
-        # Load weights in CPU (move the model to GPU after loading weights)
-        # self.model = self.model.cuda(rank)
+        if 'moe' in config:
+            with torch.device("meta"):
+                self.model = Qwen3MoeForCausalLM(config['moe'], self.block_size)
+            load_moe_weights(self.model, path_str, f"cuda:{rank}")
+        elif model_name == 'Llama-3.2-1B-Instruct':
+            self.model = LlamaForCausalLM(
+                vocab_size=config['vocab_size'],
+                hidden_size=config['hidden_size'],
+                head_dim=config['head_dim'],
+                num_qo_heads=config['num_qo_heads'],
+                num_kv_heads=config['num_kv_heads'],
+                has_attn_bias=config['has_attn_bias'],
+                rms_norm_epsilon=config['rms_norm_epsilon'],
+                rope_base=config['rope_base'],
+                max_position_embeddings=config['max_position_embeddings'],
+                intermediate_size=config['intermediate_size'],
+                ffn_bias=config['ffn_bias'],
+                num_layers=config['num_layers'],
+                block_size=self.block_size,
+                tie_word_embeddings=config['tie_word_embeddings'],
+            ).cuda(rank)
+            load_weights_from_checkpoint(self.model, path_str)
+        else:
+            raise ValueError(f"Unsupported model: {path_str}")
 
         self.sampler = SamplerLayer()
 
         # Store default dtype before it's needed in allocate_kv_cache
-        self.default_dtype = torch.get_default_dtype()
+        self.default_dtype = next(self.model.parameters()).dtype
 
         # Debug flag for first decode step
         self._first_decode = False
@@ -96,7 +72,6 @@ class ModelRunner:
             self.capture_cudagraph()
 
         torch.set_default_device(f'cuda:{rank}')
-        torch.set_default_dtype(self.default_dtype)
 
         # IMPORTANT: Set up shared memory and barrier AFTER all model initialization
         # This ensures both ranks complete warmup/allocation before rank 1 enters its event loop
@@ -244,7 +219,7 @@ class ModelRunner:
         # allocate max possible kv cache for the model, instead for each sequence
         # this is the key for paged attention: one giant KV cache pool, divided into blocks
         # IMPORTANT: Use zeros() instead of empty() to avoid garbage values
-        allocated_kv_cache = torch.zeros(2, self.config['num_layers'], self.config['max_cached_blocks'], self.block_size, num_kv_heads, head_dim, device=f'cuda:{self.rank}')
+        allocated_kv_cache = torch.zeros(2, self.config['num_layers'], self.config['max_cached_blocks'], self.block_size, num_kv_heads, head_dim, dtype=self.default_dtype, device=f'cuda:{self.rank}')
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, 'k_cache') and hasattr(module, 'v_cache'):
@@ -280,6 +255,10 @@ class ModelRunner:
         for seq in seqs:
             token_ids = seq.token_ids
             num_cached_tokens = seq.num_cached_tokens
+            if num_cached_tokens and 'moe' in self.config:
+                # Prefill 算子只读本批的 K/V。重算前缀，但不覆盖共享的物理页。
+                slot_mappings.extend([-1] * num_cached_tokens)
+                num_cached_tokens = 0
             input_ids.extend(token_ids[num_cached_tokens:])
             seqlens_q.append(len(token_ids) - num_cached_tokens)
             seqlens_k.append(len(token_ids))

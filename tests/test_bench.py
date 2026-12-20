@@ -30,7 +30,7 @@ def test_metrics_and_files(tmp_path):
 
 def test_mixed_lengths():
     args = SimpleNamespace(num_prompts=3, seed=7, input_len=[10, 20], output_len=[2, 4],
-                           model="Qwen3-0.6B", temperature=0.6, ignore_eos=True)
+                           model="Qwen3-30B-A3B", temperature=0.6, ignore_eos=True)
     data = make_requests(args)
     assert [len(d["messages"][0]["content"]) for d in data] == [10, 20, 10]
     assert [d["max_tokens"] for d in data] == [2, 4, 2]

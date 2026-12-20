@@ -13,38 +13,9 @@ from myvllm.sampling_parameters import SamplingParams as MiniSamplingParams
 # ===== vllm =====
 from vllm import LLM as VLLM
 from vllm import SamplingParams as VLLMSamplingParams
+from main import DEFAULT_MODEL, build_config
 
-
-
-config = {
-    'max_num_sequences': 16,
-    'max_num_batched_tokens': 1024,
-    'max_cached_blocks': 1024,
-    'block_size': 256,
-    'world_size': 1,
-    'model_name_or_path': 'Qwen/Qwen3-0.6B',
-    'enforce_eager': True,
-    'vocab_size': 151936,  # Fixed: was 151643, HF model uses 151936
-    'hidden_size': 1024,
-    'num_heads': 16,
-    'head_dim': 128,  # Fixed: was 64, should be 128 (hidden_size / num_heads for GQA output)
-    'num_kv_heads': 8,
-    'intermediate_size': 3072,
-    'num_layers': 28,
-    'tie_word_embeddings': True,
-    'base': 1000000,  # Fixed: was 10000, HF uses rope_theta=1000000
-    'rms_norm_epsilon': 1e-6,
-    'qkv_bias': False,
-    'scale': 1,
-    'max_position': 32768, # should be >= max_model_length, max position index allowed in rotary embedding
-    'ffn_bias': False,  # Fixed: HF Qwen3 doesn't use MLP bias
-    'max_num_batch_tokens': 4096,
-    'max_model_length': 128,
-    'gpu_memory_utilization': 0.9,
-    'eos': 151645,  # Fixed: should match tokenizer.eos_token_id
-}
-
-MODEL_NAME = "Qwen/Qwen3-0.6B"
+MODEL_NAME = DEFAULT_MODEL
 PROMPTS = [
     "introduce yourself" ,
     "list all prime numbers within 100" ,
@@ -61,11 +32,11 @@ def cuda_sync():
 
 
 def run_minivllm(tokenizer):
-    llm = MiniLLM(config=config)  
+    llm = MiniLLM(config=build_config(MODEL_NAME))
     sampling = MiniSamplingParams(
         temperature=0.6,
         max_tokens=OUTPUT_TOKENS,
-        max_model_length=128,
+        max_model_length=2048,
     )
 
     prompts = [
@@ -145,7 +116,7 @@ def run_vllm(tokenizer):
 def run_transformers_test(tokenizer):
     # transformers
     inputs = tokenizer(PROMPTS, return_tensors="pt", padding=True, truncation=True).to(device)
-    model = AutoModelForCausalLM.from_pretrained(MODEL_NAME).to(device)
+    model = AutoModelForCausalLM.from_pretrained(MODEL_NAME, dtype=torch.bfloat16).to(device)
 
     # Prepare attention_mask explicitly
     attention_mask = inputs["attention_mask"]

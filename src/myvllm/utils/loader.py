@@ -1,9 +1,29 @@
+import json
+from pathlib import Path
 import torch
 from torch import nn
 import os
 from safetensors import safe_open
 from transformers import AutoConfig
 import re
+
+
+def load_moe_weights(model, path, device, prefix=""):
+    """按 HF 原名装载 BF16 权重。传入 model.layers.0. 时只读取第 0 层。"""
+    path = Path(path)
+    index = json.loads((path / "model.safetensors.index.json").read_text())
+    shards = {}
+    for name, shard in index["weight_map"].items():
+        if name.startswith(prefix):
+            shards.setdefault(shard, []).append(name)
+
+    weights = {}
+    for shard, names in shards.items():
+        with safe_open(path / shard, framework="pt", device="cpu") as f:
+            for name in names:
+                weights[name.removeprefix(prefix)] = f.get_tensor(name).to(device)
+    # 模型在 meta 上构造，直接绑定权重，避免再分配一份参数。
+    model.load_state_dict(weights, strict=True, assign=True)
 
 
 def default_weight_loader(param, weight):

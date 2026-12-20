@@ -150,7 +150,7 @@ def save(path, report):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", default="http://127.0.0.1:8001")
-    parser.add_argument("--model", default="Qwen3-0.6B")
+    parser.add_argument("--model", default="Qwen3-30B-A3B")
     parser.add_argument("--num-prompts", type=int, default=16)
     parser.add_argument("--input-len", type=int, nargs="+", default=[128], help="用户消息的数字位数，可填多个长度")
     parser.add_argument("--output-len", type=int, nargs="+", default=[32])

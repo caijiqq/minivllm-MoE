@@ -24,8 +24,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 # 同步依赖
 uv sync
 
-# 运行推理引擎
-uv run python main.py
+# 单卡验证 BF16 第 0 层
+uv run python check_layer.py --model /path/to/Qwen3-30B-A3B
 
 # prefilling 基准测试
 uv run python benchmark_prefilling.py
@@ -37,19 +37,10 @@ uv run python benchmark_decoding.py
 ## 每个脚本的作用
 
 ```bash
-uv run python main.py
+uv run python main.py --model /path/to/Qwen3-30B-A3B
 ```
-主推理引擎演示入口
 
-演示了使用自定义引擎实现的完整 LLM 推理流程：
-- 基于 Qwen3-0.6B，采用随机初始化
-- 创建60个聊天 prompt（2个基础 prompt 各重复30次）
-- 通过自定义 LLM 引擎使用批处理处理 prompt
-- 使用 Pageattention 和 KV cache 管理来提高推理效率
-- 每个 prompt 生成最多256个 tokens，采用温度采样
-
-展示了自定义vLLM实现如何处理带有内存高效注意力的批量文本生成。
-
+本分支使用 Qwen3-30B-A3B BF16 权重，专家由 PyTorch 逐个计算。保留原有 Triton 注意力和分页 KV 缓存。当前 MoE 只支持单卡，全模型权重约 56.9 GiB，还需要激活和 KV 缓存空间。48 GiB 卡可用上面的命令做单层对照。详见 [单层验证、在线服务和压测](SERVING.md)。
 
 ```bash
 uv run python benchmark_prefilling.py
