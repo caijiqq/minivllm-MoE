@@ -3,6 +3,8 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
+from myvllm.utils import get_context
+
 
 class Expert(nn.Module):
     def __init__(self, config):
@@ -21,6 +23,7 @@ class MoE(nn.Module):
         super().__init__()
         self.backend = getattr(config, "moe_backend", "torch")
         self.attention_dp = getattr(config, "attention_dp", False)
+        self.prefill_overlap = getattr(config, "prefill_overlap", False)
         self.top_k = config.num_experts_per_tok
         self.normalize = config.norm_topk_prob
         self.gate = nn.Linear(config.hidden_size, config.num_experts, bias=False)
@@ -55,20 +58,49 @@ class MoE(nn.Module):
             output.index_add_(0, token, result * weights[token, slot, None])
         return output
 
-    def forward(self, x):
-        if self.attention_dp:
-            # 每张卡只送出自己的 token。汇合后仍按原有全局编号路由。
-            local = x
-            x = local.new_empty((self.world_size * len(local), local.size(1)))
-            dist.all_gather_into_tensor(x, local.contiguous())
+    def _local_experts(self, x):
         weights, ids = self.route(x)
         if self.backend == "triton":
             # Router 保留原编号和 Top-K 顺序，只有连续存放的 Triton 权重需要换号。
             if self.order is not None:
                 ids = self.logical_to_slot[ids]
-            output = self.experts(x, weights, ids)
-        else:
-            output = self.torch_experts(x, weights, ids)
+            return self.experts(x, weights, ids)
+        return self.torch_experts(x, weights, ids)
+
+    def _overlap_prefill(self, local):
+        # 两卡已补齐至等长，按相同边界分块，每块内仍按 rank 排列。
+        def gather(chunk):
+            x = chunk.new_empty((len(chunk) * self.world_size, chunk.size(1)))
+            work = dist.all_gather_into_tensor(x, chunk, async_op=True)
+            return x, work
+
+        a, b = local.contiguous().chunk(2)
+        result = torch.empty_like(local, memory_format=torch.contiguous_format)
+        out_a, out_b = result.chunk(2)
+        x_a, ag_a = gather(a)
+        x_b, ag_b = gather(b)
+
+        # NCCL 依次执行 AG-A、AG-B、RS-A、RS-B。计算流只等当前块。
+        ag_a.wait()
+        y_a = self._local_experts(x_a)  # 与 AG-B 重叠
+        rs_a = dist.reduce_scatter_tensor(out_a, y_a, async_op=True)
+
+        ag_b.wait()
+        y_b = self._local_experts(x_b)  # 与 RS-A 重叠
+        rs_b = dist.reduce_scatter_tensor(out_b, y_b, async_op=True)
+        rs_a.wait()
+        rs_b.wait()
+        return result
+
+    def forward(self, x):
+        if self.attention_dp:
+            if self.prefill_overlap and get_context().is_prefill and len(x) >= 2:
+                return self._overlap_prefill(x)
+            # 每张卡只送出自己的 token。汇合后仍按原有全局编号路由。
+            local = x
+            x = local.new_empty((self.world_size * len(local), local.size(1)))
+            dist.all_gather_into_tensor(x, local.contiguous())
+        output = self._local_experts(x)
         # 即使本卡没有命中专家，也要参加求和。残差由 Decoder 在求和后加一次。
         if self.attention_dp:
             # 对两份专家部分和求和，每张卡只取回自己那段，残差仍在本地加。

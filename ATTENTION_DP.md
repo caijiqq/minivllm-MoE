@@ -42,3 +42,16 @@ CSV 每行记录一次调用中一层的 Top-K 命中数，字段为 `stage,step
 - 面向两卡、等长、并发足够的请求。单独请求时空闲卡仍参加所有集合通信。长短输入差异越大，补齐越多。本版按请求数分配，未实现按长度分桶、请求迁移或 All-to-All。
 - 启动时用双卡满长输入预热，以较小的 KV 页容量为准。页长 256，8320 需 33 页/条。32 并发至少需要 DP 每卡 528 页或 TP 每卡 1056 页。异步服务会根据实际容量限制活跃请求。原在线路径禁用前缀共享的策略保持不变。
 - 测试见 [test_attention_dp.py](tests/test_attention_dp.py)。CPU 上 Gloo 运行两个进程，并用小模型对照 Transformers。真实权重下 TP 归约与完整矩阵的运算顺序不同，使用相同历史比较 logits 分布。
+
+## 可选的 Prefill 通信重叠
+
+在上面的双卡 Triton 命令中加 `--prefill-overlap`。默认串行，可与 `--expert-map` 一起使用。
+Attention 仍处理完整输入，只有 MoE 将每卡已补齐的 token 行分成 A、B 两块。
+
+1. 异步提交两次 All-Gather。A 到齐即可算 A，此时 B 可以继续传输。
+2. 异步提交 A 的 Reduce-Scatter。B 到齐即可算 B，随后归约 B。
+3. 两块分别写入本地输出的前后两段，归约完成后才做残差加法。
+
+每层的集合通信从两次变为四次，总数据量不变。PyTorch NCCL 使用自己的通信流，
+计算流通过 Work.wait() 建立依赖。实际重叠程度取决于 GPU 资源和块大小。
+单行输入与 Decode 仍走原路径，CUDA Graph 不变。这不会改变 Prefill 的调度粒度。
