@@ -1,25 +1,32 @@
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 from test_async import make_engine
-from serve import create_app
+from serve import StreamDecoder, create_app
 
 
 class TinyTokenizer:
     def apply_chat_template(self, messages, **options):
         return [1, 2, 3, 4]
 
+    @property
+    def backend_tokenizer(self):
+        return self
+
     def decode(self, ids, **options):
-        # 模拟一个汉字的 UTF-8 字节分两次到达。
-        return ["", "\ufffd", "中", "中文"][len(ids)]
+        # CPU 测试引擎在 prompt 的最后一个 ID 4 之后依次返回 5、6、7。
+        data = {5: "中".encode()[:1], 6: "中".encode()[1:], 7: "文".encode()}
+        return b"".join(data[i] for i in ids).decode(errors="replace")
 
 
-def test_chat():
+@pytest.mark.parametrize("mode", ["full", "incremental"])
+def test_chat(mode):
     engine = make_engine()
     engine.tokenizer = TinyTokenizer()
     body = dict(model="Qwen3-30B-A3B", messages=[dict(role="user", content="你好")], max_tokens=3)
     path = "/v1/chat/completions"
-    with TestClient(create_app(engine)) as client:
+    with TestClient(create_app(engine, detokenizer=mode)) as client:
         assert client.get("/health").status_code == 200
         assert client.get("/v1/models").json()["data"][0]["id"] == "Qwen3-30B-A3B"
         assert client.post(path, json=dict(body, model="unknown")).status_code == 404
@@ -42,3 +49,26 @@ def test_chat():
         body.update(stream=False)
         assert client.post(path, json=body).json()["choices"][0]["finish_reason"] == "stop"
     assert engine.scheduler.is_finished()
+
+
+@pytest.mark.parametrize("raw", [
+    [b"ok" + "中".encode()[:1], "中".encode()[1:], b" !"],
+    [bytes([i]) for i in "🧪中文".encode()],
+    [b"OK", b"", bytes([0xe4])],
+    ["�".encode(), b"A", bytes([0xff]), b"B"],
+])
+def test_stream_delta(raw):
+    class Bytes:
+        backend_tokenizer = property(lambda self: self)
+
+        def decode(self, ids, **kwargs):
+            return b"".join(raw[i] for i in ids).decode(errors="replace")
+
+    def chunks(mode):
+        decoder = StreamDecoder(Bytes(), mode)
+        ids = list(range(len(raw)))
+        result = [decoder.delta(ids[:n]) for n in range(1, len(ids) + 1)]
+        return result + [decoder.delta(ids, final=True)]
+
+    assert chunks("incremental") == chunks("full")
+    assert "".join(chunks("incremental")) == b"".join(raw).decode(errors="replace")

@@ -68,6 +68,17 @@ curl -N http://127.0.0.1:8001/v1/chat/completions \
 
 支持文本 Chat Completions 的常用子集。省略 `stream` 返回一次性 JSON。沿用原采样器，温度默认 0.6，范围是 (1e-10, 2]，不支持温度 0。聊天模板计入输入长度。
 
+## SSE 增量反分词
+
+Qwen3 默认使用 `--detokenizer incremental`。每个请求独立记录已确认的 token 边界。
+使用 Qwen3 的 ByteLevel 后端解码新 token 和尚未完成的尾段。遇到可能跨 token 的
+UTF-8 字符时，先发送完整前缀，保留尾段并记住已发送的字符数，结束时再输出剩余文本。
+每次采样仍发送一个带 `token_id` 的事件，即使本次新增文本为空。
+
+传入 `--detokenizer full` 可复现每步重解码完整输出的原路径。普通 JSON 响应仍在生成结束后
+一次性解码。若换成依赖前文空格或其他上下文的分词器，使用 full 并重新验证输出。
+服务不修改 Python 线程切换间隔。
+
 ## 请求如何合批
 
 1. [serve.py](serve.py) 用引擎自己的 tokenizer 构造输入，普通和流式响应都消费同一条异步生成器。

@@ -30,7 +30,32 @@ class ChatRequest(BaseModel):
     ignore_eos: bool = False  # 压测时可固定输出长度
 
 
-def create_app(engine, name="Qwen3-30B-A3B"):
+class StreamDecoder:
+    """每条 SSE 请求独享。Qwen3 ByteLevel 只需重解码可能含残缺 UTF-8 的尾段。"""
+
+    def __init__(self, tokenizer, mode):
+        self.tokenizer = tokenizer
+        self.incremental = mode == "incremental"
+        self.start = 0  # 尚未确认完整的第一个 token
+        self.sent = 0   # 尾段内已经发出的字符数
+
+    def delta(self, tokens, final=False):
+        if self.incremental:
+            text = self.tokenizer.backend_tokenizer.decode(tokens[self.start:], skip_special_tokens=True)
+        else:
+            text = self.tokenizer.decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+
+        # 末尾的替换字符可能在下一步拼成完整字符。请求结束时按原样输出。
+        ready = text if final else text.rstrip("\ufffd")
+        delta = ready[self.sent:]
+        self.sent = len(ready)
+        if self.incremental and ready == text:
+            self.start = len(tokens)
+            self.sent = 0
+        return delta
+
+
+def create_app(engine, name="Qwen3-30B-A3B", detokenizer="incremental"):
     tokenizer = engine.tokenizer
     driver = AsyncEngine(engine)
 
@@ -97,17 +122,14 @@ def create_app(engine, name="Qwen3-30B-A3B"):
 
         async def stream():
             yield event([dict(index=0, delta={"role": "assistant"}, finish_reason=None)])
-            sent = 0
+            decoder = StreamDecoder(tokenizer, detokenizer)
             async with aclosing(output):
                 async for token in output:
                     tokens.append(token)
-                    # 一个汉字可能跨多个 token。等字节完整后再输出新增文字。
-                    text = decode().rstrip("\ufffd")
-                    delta = {"content": text[sent:]}
-                    sent = len(text)
+                    delta = {"content": decoder.delta(tokens)}
                     # 每次采样一个事件，token_id 让压测端区分采样和纯协议事件。
                     yield event([dict(index=0, delta=delta, finish_reason=None)], token_id=token)
-            tail = decode()[sent:]
+            tail = decoder.delta(tokens, final=True)
             delta = {"content": tail} if tail else {}
             yield event([dict(index=0, delta=delta, finish_reason=finish_reason())])
             if (body.stream_options or {}).get("include_usage"):
@@ -134,6 +156,8 @@ def main():
     parser.add_argument("--expert-map", help="静态专家布局 JSON，默认按编号连续分片")
     parser.add_argument("--moe-backend", choices=["torch", "triton"], default="torch")
     parser.add_argument("--enforce-eager", action="store_true", help="关闭 Decode CUDA Graph")
+    parser.add_argument("--detokenizer", choices=["incremental", "full"], default="incremental",
+                        help="SSE 流式解码，full 每步重新解码全部输出")
     args = parser.parse_args()
     config = build_config(args.model, args.max_seqs, args.max_length, args.world_size,
                           args.moe_backend, args.enforce_eager, args.attention_dp, args.expert_map)
@@ -141,7 +165,7 @@ def main():
         parser.error("检查 --max-seqs 和 --max-length 是否在模型范围内")
 
     engine = LLMEngine(config)
-    uvicorn.run(create_app(engine), host=args.host, port=args.port)
+    uvicorn.run(create_app(engine, detokenizer=args.detokenizer), host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
